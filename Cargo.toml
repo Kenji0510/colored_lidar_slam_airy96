@@ -1,8 +1,8 @@
 [package]
-name = "re_lidar_slam"
+name = "colored_lidar_slam_airy96"
 version = "0.1.0"
 edition = "2024"
-default-run = "re_lidar_slam"
+default-run = "colored_lidar_slam_airy96"
 
 [dependencies]
 anyhow = "1"

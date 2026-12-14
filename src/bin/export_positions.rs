@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use plotters::prelude::*;
-use re_lidar_slam::types::{FrameLog, FrameTiming};
+use colored_lidar_slam_airy96::types::{FrameLog, FrameTiming};
 
 const DEFAULT_JSON: &str = "data/output/debug/07112026/park06/frame_logs.json";
 

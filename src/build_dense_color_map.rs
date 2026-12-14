@@ -13,7 +13,7 @@
 
 use anyhow::{Context, Result, bail};
 use pcd_rs::Reader;
-use re_lidar_slam::{
+use colored_lidar_slam_airy96::{
     dense_color_map::{DenseColorMap, DenseColorMapConfig},
     file_handler::{save_pcd_xyzrgb, save_pcd_xyzrgb_frame},
     types::{FrameLog, FrameRegistrationResult, PointXYZRGB},

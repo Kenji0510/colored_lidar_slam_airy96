@@ -25,7 +25,7 @@ RUN_DIR="data/output/offset_sweep/$(date +%Y%m%d-%H%M%S)"
 SUMMARY="$RUN_DIR/summary.tsv"
 
 mkdir -p "$RUN_DIR"
-cargo build --release --bin re_lidar_slam
+cargo build --release --bin colored_lidar_slam_airy96
 
 header_written=0
 for ms in $OFFSETS_MS; do
@@ -35,7 +35,7 @@ for ms in $OFFSETS_MS; do
     echo "=== image time offset ${ms} ms (${sec} s) -> $log"
 
     # shellcheck disable=SC2086  # EXTRA_ARGS は意図的に単語分割する
-    if ! RUST_LOG=info ./target/release/re_lidar_slam \
+    if ! RUST_LOG=info ./target/release/colored_lidar_slam_airy96 \
         --lidar "$LIDAR" --image-time-offset "$sec" --output-tag "$tag" $EXTRA_ARGS \
         >"$log" 2>&1; then
         echo "    run failed (see $log)"

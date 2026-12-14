@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use nalgebra::{Matrix3, Matrix4, Point3, Quaternion, UnitQuaternion, Vector3};
-use re_lidar_slam::{
+use colored_lidar_slam_airy96::{
     camera::{
         CameraIntrinsics, build_camera_from_lidar, colorize_world_points, project_camera_point,
     },
@@ -210,7 +210,7 @@ where
 
 fn print_usage() {
     println!(
-        "Usage: re_lidar_slam [--lidar <mid70|airy96|avia>] [--no-visual-alignment] \
+        "Usage: colored_lidar_slam_airy96 [--lidar <mid70|airy96|avia>] [--no-visual-alignment] \
          [--image-time-offset <sec>] [--output-tag <name>]"
     );
     println!("  --lidar  Select the point-cloud sensor (default: mid70)");
@@ -2716,11 +2716,11 @@ mod tests {
 
     #[test]
     fn vertical_recovery_discards_rotation_and_xy_translation() {
-        let delta = re_lidar_slam::icp::Vector6f::new(1.0, 2.0, 3.0, 4.0, 5.0, -0.45);
+        let delta = colored_lidar_slam_airy96::icp::Vector6f::new(1.0, 2.0, 3.0, 4.0, 5.0, -0.45);
 
         assert_eq!(
             retain_world_z_translation(&delta),
-            re_lidar_slam::icp::Vector6f::new(0.0, 0.0, 0.0, 0.0, 0.0, -0.45)
+            colored_lidar_slam_airy96::icp::Vector6f::new(0.0, 0.0, 0.0, 0.0, 0.0, -0.45)
         );
     }
 
