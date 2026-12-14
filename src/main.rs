@@ -2,10 +2,12 @@ use anyhow::{Result, bail};
 use nalgebra::{Matrix3, Matrix4, Point3, Quaternion, UnitQuaternion, Vector3};
 use colored_lidar_slam_airy96::{
     camera::{
-        CameraIntrinsics, build_camera_from_lidar, colorize_world_points, project_camera_point,
+        AR0234_CALIBRATION, CameraCalibration, CameraIntrinsics, PixelSample,
+        build_camera_from_lidar, colorize_world_points, pick_point_colors, sample_point_colors,
     },
     color_selection::{
-        ColorSelectionConfig, FrameColorInput, camera_motion_at, select_frame_colors,
+        CameraMotion, ColorSelectionConfig, FrameColorInput, camera_motion_at,
+        merge_color_observations, select_frame_colors,
     },
     dense_color_map::{DenseColorMap, DenseColorMapConfig},
     deskew_points::deskew_points,
@@ -24,9 +26,9 @@ use colored_lidar_slam_airy96::{
     },
     predict_pose_by_imu::{align_imu_timestamps, build_rotation_trajectory},
     types::{
-        ColoredPoint, ColoringLog, CurrentFrameInfo, FrameLog, FrameRegistrationResult, FrameTiming, IMU,
-        ImageFrameMetadata, ImageRegistrationResult, LidarRegistrationResult, PointXYZ,
-        PointXYZRGB, RegistrationPose, SLAMMap, VisualAlignmentLog,
+        CameraFrameLog, ColoringLog, CurrentFrameInfo, FrameLog, FrameRegistrationResult,
+        FrameTiming, IMU, ImageFrameMetadata, ImageRegistrationResult, LidarRegistrationResult,
+        PointXYZ, PointXYZRGB, RegistrationPose, SLAMMap, VisualAlignmentLog,
     },
     visual_alignment::{VisualAligner, VisualAlignmentConfig, VisualFrame},
     voxel_map::{
@@ -38,72 +40,97 @@ use colored_lidar_slam_airy96::{
         voxel_downsample_points_and_maps_dual,
     },
 };
+use image::RgbImage;
 use std::{
     ffi::OsString,
     time::{Duration, Instant},
 };
 
-const DATASET_DIR: &str = "/mnt/nas/share/avia/11222026/01";
-// const DATASET_DIR: &str = "/mnt/nas/share/airy96/06212026/park05";
-const SAVE_ROOT_DIR: &str = "data/output/11282026";
+// ===========================================================================
+// 入力・出力のパス（データセットごとにここを書き換える）
+// ===========================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LidarModel {
-    Mid70,
-    Airy96,
-    Avia,
+/// Airy-96 の点群（cloud_<N>.pcd が並ぶディレクトリ）。
+/// rslidar_sdk の出力そのまま（追加の座標変換なし）を前提とする:
+/// 原点は Airy-96 の台座中心、x はコネクタの反対側、y は左、z はドーム方向。
+const PCD_DIR: &str = "/mnt/nas02/airy96/12142026/01/airy96/pcd";
+/// Airy-96 内蔵 IMU のデータ（JSON）。
+const IMU_FILE: &str = "/mnt/nas02/airy96/12142026/01/airy96/imu/imu_data.json";
+/// 結果の保存先: `<SAVE_ROOT_DIR>/<OUTPUT_NAME>`（`--output-tag` を付けると
+/// `<SAVE_ROOT_DIR>/<OUTPUT_NAME>_<tag>`）。
+const SAVE_ROOT_DIR: &str = "data/output/12142026";
+const OUTPUT_NAME: &str = "airy96_2cam";
+
+// ===========================================================================
+// カメラ（入力のパス・取り付け位置と向き・内部パラメータ）
+// ===========================================================================
+
+/// カメラ 1 台分の設定。
+struct CameraSetup {
+    /// ログと出力での名前。
+    name: &'static str,
+    /// 画像ファイルのあるディレクトリ（`frames_json` の file_name はここからの相対パス）。
+    image_dir: &'static str,
+    /// 画像のメタデータ（時刻とファイル名の一覧）。
+    frames_json: &'static str,
+    /// LiDAR 座標で見たレンズ中心の位置 [m]。z は台座中心（点群の原点）からの高さ。
+    position_in_lidar_m: [f64; 3],
+    /// 取り付けの向き [deg]。光軸が LiDAR の +x を向いた状態から、yaw → pitch → roll の順に回す
+    /// （`build_camera_from_lidar`）。yaw は正で左（+y）、pitch は負で上を向く。
+    roll_deg: f64,
+    pitch_deg: f64,
+    yaw_deg: f64,
+    /// 内部パラメータ（キャリブレーションした画像サイズでの値）。
+    calibration: CameraCalibration,
 }
 
-impl LidarModel {
-    fn parse(value: &str) -> Result<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "mid70" | "mid-70" => Ok(Self::Mid70),
-            "airy96" | "airy-96" | "airy" => Ok(Self::Airy96),
-            "avia" | "livox-avia" => Ok(Self::Avia),
-            _ => bail!("unsupported LiDAR model '{value}'; expected 'mid70', 'airy96', or 'avia'"),
-        }
-    }
+/// Airy-96 のレーザー光学中心の高さ（台座中心からの z）[m]。rs_driver の RZ と同じ値。
+const AIRY96_OPTICAL_CENTER_HEIGHT_M: f64 = 0.04532;
 
-    fn input_subdir(self) -> &'static str {
-        match self {
-            Self::Mid70 => "mid-70",
-            Self::Airy96 => "",
-            Self::Avia => "avia",
-        }
-    }
+/// カメラの並び。画像位置合わせはこの順に 1 台ずつ行う。
+/// 左右はリグを正面（カメラ側）から見たときの向き。位置と角度は手計測の初期値。
+const CAMERAS: [CameraSetup; 2] = [
+    // camera1: 正面から見て左（機体の右 = −y 側）。外向き 30°・上向き 30°。
+    // レンズ中心: 前 2.0 cm、右 6.7 cm、レーザー中心の 1 cm 上。
+    CameraSetup {
+        name: "camera1",
+        image_dir: "/mnt/nas02/airy96/12142026/01/camera1",
+        frames_json: "/mnt/nas02/airy96/12142026/01/camera1/frames.json",
+        position_in_lidar_m: [0.020, -0.067, AIRY96_OPTICAL_CENTER_HEIGHT_M + 0.010],
+        roll_deg: 0.0,
+        pitch_deg: -30.0,
+        yaw_deg: -30.0,
+        // TODO: camera1 自身のキャリブレーション値に置き換える（今は従来の 1 台構成の値）。
+        calibration: AR0234_CALIBRATION,
+    },
+    // camera2: 正面から見て右（機体の左 = +y 側）。外向き 30°・上向き 27°。
+    // レンズ中心: 前 2.0 cm、左 7.0 cm、レーザー中心の 1 cm 上。
+    CameraSetup {
+        name: "camera2",
+        image_dir: "/mnt/nas02/airy96/12142026/01/camera2",
+        frames_json: "/mnt/nas02/airy96/12142026/01/camera2/frames.json",
+        position_in_lidar_m: [0.020, 0.070, AIRY96_OPTICAL_CENTER_HEIGHT_M + 0.010],
+        roll_deg: 0.0,
+        pitch_deg: -27.0,
+        yaw_deg: 30.0,
+        // TODO: camera2 自身のキャリブレーション値に置き換える（今は従来の 1 台構成の値）。
+        calibration: AR0234_CALIBRATION,
+    },
+];
 
-    fn name(self) -> &'static str {
-        match self {
-            Self::Mid70 => "mid70",
-            Self::Airy96 => "airy96",
-            Self::Avia => "avia",
-        }
-    }
-
-    fn imu_to_lidar_rotation(self) -> UnitQuaternion<f64> {
-        match self {
-            Self::Mid70 => make_imu_to_mid70_rotation(),
-            Self::Airy96 => make_imu_to_airy96_rotation(),
-            Self::Avia => make_imu_to_avia_rotation(),
-        }
-    }
-
-    /// IMU原点をLiDAR座標系で表した位置。IMU積分位置からLiDAR原点位置への
-    /// レバーアーム補正（predict_pose_by_imu）に使う。既知の値がないセンサーは
-    /// ゼロ（IMUとLiDARが同一原点とみなす、従来どおりの挙動）とする。
-    fn imu_origin_in_lidar_frame_m(self) -> Vector3<f64> {
-        match self {
-            Self::Mid70 | Self::Airy96 => Vector3::zeros(),
-            Self::Avia => Vector3::new(
-                IMU_TO_AVIA_TRANSLATION_X_M,
-                IMU_TO_AVIA_TRANSLATION_Y_M,
-                IMU_TO_AVIA_TRANSLATION_Z_M,
-            ),
-        }
+impl CameraSetup {
+    fn camera_from_lidar(&self) -> Matrix4<f64> {
+        let [x, y, z] = self.position_in_lidar_m;
+        build_camera_from_lidar(
+            Vector3::new(x, y, z),
+            self.roll_deg,
+            self.pitch_deg,
+            self.yaw_deg,
+        )
     }
 }
 
-/// 画像タイムスタンプに足す時刻オフセットの既定値 [s]。
+/// 画像タイムスタンプに足す時刻オフセットの既定値 [s]（全カメラ共通）。
 /// FAST-LIVO2 の `time_offset/img_time_offset` と同じく、画像ヘッダ時刻 + offset を
 /// LiDAR/IMU 時刻系での撮像時刻とみなす。
 const DEFAULT_IMAGE_TIME_OFFSET_SEC: f64 = 0.1;
@@ -112,11 +139,10 @@ const MAX_ABS_IMAGE_TIME_OFFSET_SEC: f64 = 1.0;
 
 #[derive(Debug, Clone, PartialEq)]
 struct RunOptions {
-    lidar_model: LidarModel,
     visual_alignment_enabled: bool,
-    /// 画像タイムスタンプに足す時刻オフセット [s]。
+    /// 画像タイムスタンプに足す時刻オフセット [s]（全カメラ共通）。
     image_time_offset_sec: f64,
-    /// 出力先を `<SAVE_ROOT_DIR>/<lidar>_<tag>` に分ける（比較実行で上書きしないため）。
+    /// 出力先を `<SAVE_ROOT_DIR>/<OUTPUT_NAME>_<tag>` に分ける（比較実行で上書きしないため）。
     output_tag: Option<String>,
 }
 
@@ -154,12 +180,11 @@ fn parse_command_line<I>(args: I) -> Result<CommandLineAction>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut lidar_model = LidarModel::Mid70;
     let mut visual_alignment_enabled = true;
     let mut image_time_offset_sec = DEFAULT_IMAGE_TIME_OFFSET_SEC;
     let mut output_tag = None;
     let mut args = args.into_iter();
-    let mut next_value = |args: &mut I::IntoIter, name: &str| -> Result<String> {
+    let next_value = |args: &mut I::IntoIter, name: &str| -> Result<String> {
         args.next()
             .ok_or_else(|| anyhow::anyhow!("{name} requires a value"))?
             .into_string()
@@ -174,14 +199,6 @@ where
         match argument.as_str() {
             "-h" | "--help" => return Ok(CommandLineAction::Help),
             "--no-visual-alignment" => visual_alignment_enabled = false,
-            "--lidar" => {
-                let value = next_value(&mut args, "--lidar")
-                    .map_err(|_| anyhow::anyhow!("--lidar requires 'mid70', 'airy96', or 'avia'"))?;
-                lidar_model = LidarModel::parse(&value)?;
-            }
-            _ if argument.starts_with("--lidar=") => {
-                lidar_model = LidarModel::parse(&argument["--lidar=".len()..])?;
-            }
             "--image-time-offset" => {
                 let value = next_value(&mut args, "--image-time-offset")?;
                 image_time_offset_sec = parse_image_time_offset(&value)?;
@@ -201,7 +218,6 @@ where
     }
 
     Ok(CommandLineAction::Run(RunOptions {
-        lidar_model,
         visual_alignment_enabled,
         image_time_offset_sec,
         output_tag,
@@ -210,22 +226,27 @@ where
 
 fn print_usage() {
     println!(
-        "Usage: colored_lidar_slam_airy96 [--lidar <mid70|airy96|avia>] [--no-visual-alignment] \
-         [--image-time-offset <sec>] [--output-tag <name>]"
+        "Usage: colored_lidar_slam_airy96 [--no-visual-alignment] [--image-time-offset <sec>] \
+         [--output-tag <name>]"
     );
-    println!("  --lidar  Select the point-cloud sensor (default: mid70)");
+    println!(
+        "  Input paths (PCD_DIR, IMU_FILE, CAMERAS) and the output root are set in src/main.rs"
+    );
     println!("  --no-visual-alignment  Disable the keyframe-based 9x9 visual ESIKF update");
     println!(
-        "  --image-time-offset <sec>  Add this offset to every image timestamp before image \
-         selection, coloring and visual alignment (default: {DEFAULT_IMAGE_TIME_OFFSET_SEC:+} s)"
+        "  --image-time-offset <sec>  Add this offset to every image timestamp of every camera \
+         before image selection, coloring and visual alignment \
+         (default: {DEFAULT_IMAGE_TIME_OFFSET_SEC:+} s)"
     );
     println!(
-        "  --output-tag <name>  Save results under <output>/<lidar>_<name> instead of <lidar>"
+        "  --output-tag <name>  Save results under <output>/{OUTPUT_NAME}_<name> instead of \
+         {OUTPUT_NAME}"
     );
 }
 
-// Mid-70 sparse-cloud preset.
-// The upper range matches the range used by the existing Mid-70 datasets.
+// 点群の距離の範囲 [m]。0.5 m 未満は捨てる: カメラは Airy-96 から約 7 cm の位置で、
+// レーザー中心より上にあり視野（仰角 0〜90°）に入るので、リグ自身を写した点を除く。
+// Airy-96 の測距は最大 60 m なので、上限は実質かからない。
 const MIN_DIST: f32 = 0.5;
 const MAX_DIST: f32 = 200.0;
 
@@ -236,24 +257,13 @@ const IMU_TO_AIRY96_QUAT_X: f64 = -0.705437;
 const IMU_TO_AIRY96_QUAT_Y: f64 = 0.708767;
 const IMU_TO_AIRY96_QUAT_Z: f64 = -0.00246579;
 const IMU_TO_AIRY96_QUAT_W: f64 = 0.00097028;
+/// IMU原点をAiry-96座標で表した位置 [m]（ESKF のレバーアーム）。従来どおり 0 とする
+/// （上の Translation は数 mm なので使っていない。使う場合はここに入れる）。
+const IMU_ORIGIN_IN_AIRY96_M: [f64; 3] = [0.0, 0.0, 0.0];
 
-// Mid-70原点をAiry-96座標で表した位置。回転変換の導出には回転成分のみを使う。
-const MID70_ORIGIN_IN_AIRY96_X_M: f64 = 0.0;
-const MID70_ORIGIN_IN_AIRY96_Y_M: f64 = 0.0;
-const MID70_ORIGIN_IN_AIRY96_Z_M: f64 = -0.06;
-
-// Livox Avia内蔵IMU座標からAvia LiDAR座標への外部回転・並進。
-// IMU原点は、LiDAR点群原点から見て以下の位置にある：
-// Translation (x, y, z) : -0.04165, -0.02326, 0.02840  [m]
-// 回転軸はLiDARと一致しているため回転は単位回転になる。この並進はIMU積分位置を
-// LiDAR原点位置へ変換するレバーアーム補正に使う（predict_pose_by_imu参照）。
-const IMU_TO_AVIA_TRANSLATION_X_M: f64 = -0.04165;
-const IMU_TO_AVIA_TRANSLATION_Y_M: f64 = -0.02326;
-const IMU_TO_AVIA_TRANSLATION_Z_M: f64 = 0.02840;
-
-// Mid-70 is sparser than Airy-96. Keep enough spatial support in each local-map
-// cell for stable pose estimation; the stricter filters below are used to keep
-// wall/ground boundary points out of the global map.
+// Keep enough spatial support in each local-map cell for stable pose estimation;
+// the stricter filters below are used to keep wall/ground boundary points out of
+// the global map. (Values carried over from the previous single-LiDAR setup.)
 const DOWNSAMPLE_VOXEL_SIZE: f32 = 0.25; // m
 const LOCAL_MAP_VOXEL_SIZE: f32 = 0.25; // m
 const GLOBAL_MAP_VOXEL_SIZE: f32 = 0.025; // m
@@ -531,11 +541,36 @@ fn measure_clock_read_cost_ns() -> f64 {
 /// これを超えると、短い区間の計測値に計測コストが目立って混ざる [ns]。
 const SLOW_CLOCK_READ_WARN_NS: f64 = 1_000.0;
 
+/// 実行中のカメラ 1 台分の状態。
+struct CameraRuntime {
+    setup: &'static CameraSetup,
+    /// 時刻オフセット適用後の画像の一覧。
+    frames: Vec<ImageFrameMetadata>,
+    camera_from_lidar: Matrix4<f64>,
+    /// 画像位置合わせ（キーフレームはカメラごとに持つ）。
+    aligner: VisualAligner,
+}
+
+/// 1 フレームで、カメラ 1 台について選んだ画像。
+struct CameraFrame {
+    metadata: Option<ImageFrameMetadata>,
+    /// 画像と、その大きさに合わせた内部パラメータ（画像が選べなければ None）。
+    image: Option<(RgbImage, CameraIntrinsics)>,
+}
+
+/// 画像時刻のカメラの姿勢と動き（画像位置合わせの後の状態から求める）。
+struct CameraImagePose {
+    /// 画像時刻の LiDAR 姿勢（ワールド座標）。
+    lidar_pose: Matrix4<f64>,
+    camera_from_world: Matrix4<f64>,
+    /// 画像時刻のカメラの角速度・速度（カメラ座標）。色付けのブレ量の予測に使う。
+    motion: Option<CameraMotion>,
+}
+
 fn main() -> Result<()> {
     init_logger();
 
     let RunOptions {
-        lidar_model,
         visual_alignment_enabled,
         image_time_offset_sec,
         output_tag,
@@ -546,19 +581,13 @@ fn main() -> Result<()> {
             return Ok(());
         }
     };
-    let load_dir = format!("{DATASET_DIR}/{}", lidar_model.input_subdir());
     let save_dir = match &output_tag {
-        Some(tag) => format!("{SAVE_ROOT_DIR}/{}_{tag}", lidar_model.name()),
-        None => format!("{SAVE_ROOT_DIR}/{}", lidar_model.name()),
+        Some(tag) => format!("{SAVE_ROOT_DIR}/{OUTPUT_NAME}_{tag}"),
+        None => format!("{SAVE_ROOT_DIR}/{OUTPUT_NAME}"),
     };
-    let imu_to_lidar = lidar_model.imu_to_lidar_rotation();
-    let imu_origin_in_lidar_frame = lidar_model.imu_origin_in_lidar_frame_m();
-    log::info!(
-        "LiDAR model={}, input={}, output={}",
-        lidar_model.name(),
-        load_dir,
-        save_dir,
-    );
+    let imu_to_lidar = make_imu_to_airy96_rotation();
+    let imu_origin_in_lidar_frame = Vector3::from(IMU_ORIGIN_IN_AIRY96_M);
+    log::info!("LiDAR=Airy-96, PCD={PCD_DIR}, IMU={IMU_FILE}, output={save_dir}");
 
     let clock_read_cost_ns = measure_clock_read_cost_ns();
     if clock_read_cost_ns > SLOW_CLOCK_READ_WARN_NS {
@@ -573,28 +602,47 @@ fn main() -> Result<()> {
     }
 
     // <--- Loading each data --->
-    let pcd_dir = format!("{load_dir}/pcd");
-    let pcd_files = load_pcd_files(&pcd_dir)?;
+    let pcd_files = load_pcd_files(PCD_DIR)?;
 
-    log::info!("Found {} PCD files in {}", pcd_files.len(), pcd_dir);
+    log::info!("Found {} PCD files in {}", pcd_files.len(), PCD_DIR);
 
-    let imu_dir = format!("{load_dir}/imu");
-    let imu_file = format!("{}/imu_data.json", imu_dir);
-    let imu_data = load_imu_data(&imu_file)?;
+    let imu_data = load_imu_data(IMU_FILE)?;
     let imu_data = align_imu_timestamps(&imu_data); // Align IMU timestamps to seconds
 
-    let image_meta_dir = format!("{DATASET_DIR}/camera");
-    let image_meta_file = format!("{}/frames.json", image_meta_dir);
-    let mut image_meta = load_image_meta(&image_meta_file)?;
-    // 画像ヘッダ時刻 + offset を撮像時刻とみなす。以後の画像選択・色付け・画像位置合わせ・
-    // キーフレームはすべてこの補正後の時刻を使う。
-    apply_image_time_offset(&mut image_meta.frames, image_time_offset_sec);
-    log::info!(
-        "Image time offset = {:+.6} s ({:+.3} ms) applied to {} image timestamps",
-        image_time_offset_sec,
-        image_time_offset_sec * 1000.0,
-        image_meta.frames.len(),
-    );
+    let mut cameras: Vec<CameraRuntime> = Vec::with_capacity(CAMERAS.len());
+    for setup in &CAMERAS {
+        let mut image_meta = load_image_meta(setup.frames_json)?;
+        // 画像ヘッダ時刻 + offset を撮像時刻とみなす。以後の画像選択・色付け・画像位置合わせ・
+        // キーフレームはすべてこの補正後の時刻を使う。
+        apply_image_time_offset(&mut image_meta.frames, image_time_offset_sec);
+        let camera_from_lidar = setup.camera_from_lidar();
+        let rotation: Matrix3<f64> = camera_from_lidar.fixed_view::<3, 3>(0, 0).into_owned();
+        let optical_axis = rotation.transpose() * Vector3::z();
+        log::info!(
+            "Camera {}: {} images in {} | position [{:.4}, {:.4}, {:.4}] m, \
+             roll/pitch/yaw [{:.1}, {:.1}, {:.1}] deg, optical axis in LiDAR \
+             [{:.3}, {:.3}, {:.3}] | image time offset {:+.3} ms",
+            setup.name,
+            image_meta.frames.len(),
+            setup.image_dir,
+            setup.position_in_lidar_m[0],
+            setup.position_in_lidar_m[1],
+            setup.position_in_lidar_m[2],
+            setup.roll_deg,
+            setup.pitch_deg,
+            setup.yaw_deg,
+            optical_axis.x,
+            optical_axis.y,
+            optical_axis.z,
+            image_time_offset_sec * 1000.0,
+        );
+        cameras.push(CameraRuntime {
+            setup,
+            frames: image_meta.frames,
+            camera_from_lidar,
+            aligner: VisualAligner::new(VisualAlignmentConfig::default()),
+        });
+    }
     // <--- Loading each data --->
 
     // <--- Initialize current frame info --->
@@ -670,14 +718,7 @@ fn main() -> Result<()> {
     let mut registration_results: Vec<FrameRegistrationResult> = Vec::with_capacity(pcd_files.len());
     let frame_cloud_dir = format!("{save_dir}/{FRAME_COLORED_CLOUD_SUBDIR}");
     std::fs::create_dir_all(&frame_cloud_dir)?;
-    let mut visual_aligner = VisualAligner::new(VisualAlignmentConfig::default());
 
-    let camera_from_lidar = build_camera_from_lidar(
-        Vector3::new(0.01, 0.0, 0.035), // カメラ位置 [m]
-        -1.0,                           // roll [deg]（未確定）
-        1.0,                          // pitch [deg] 0.18
-        0.85,                          // yaw [deg]
-    );
     // GlobalMap の各セルは、スコア（距離 × 角度 × 露光 × 鮮鋭さ）が最も高い 1 回の観測の色を持つ。
     // 暗すぎる・ブレすぎる・白飛びの多い画像のフレームでは色を付けない。
     let color_selection_config = ColorSelectionConfig::default();
@@ -724,51 +765,70 @@ fn main() -> Result<()> {
         // 中央時刻との差が50 ms以内の画像を採用する。
         let max_image_time_diff_sec = 0.050;
 
-        let coloring_image_select_start = Instant::now();
-        let selected_image = find_nearest_image_frame(
-            &image_meta.frames,
-            current_frame_mid_time,
-            max_image_time_diff_sec,
-        );
-        let coloring_image_select_time = coloring_image_select_start.elapsed();
-
-        let load_image_start = Instant::now();
-        let selected_rgb_image: Option<image::RgbImage> = match selected_image {
-            Some(metadata) => Some(load_rgb_image(
-                &std::path::Path::new(&image_meta_dir).join(&metadata.file_name),
-            )?),
-            None => None,
-        };
-        let load_image_time = load_image_start.elapsed();
-
-        match (selected_image, selected_rgb_image.as_ref()) {
-            (Some(metadata), Some(rgb_image)) => {
-                log::debug!(
-                    "Frame {i} [image] {} lidar_mid={:.6} image_time={:.6} delta={:+.3} ms \
-                     size={}x{}",
-                    metadata.file_name,
-                    current_frame_mid_time,
-                    metadata.timestamp_sec,
-                    (metadata.timestamp_sec - current_frame_mid_time) * 1000.0,
-                    rgb_image.width(),
-                    rgb_image.height(),
-                );
-                if (rgb_image.width(), rgb_image.height()) != (metadata.width, metadata.height) {
-                    log::warn!(
-                        "Frame {i}: image {} is {}x{} but its metadata says {}x{}",
-                        metadata.file_name,
-                        rgb_image.width(),
-                        rgb_image.height(),
-                        metadata.width,
-                        metadata.height,
-                    );
-                }
-            }
-            _ => log::debug!(
-                "Frame {i} [image] no image within {:.0} ms of lidar_mid={:.6}",
-                max_image_time_diff_sec * 1000.0,
+        // カメラごとに、LiDAR フレームの中央時刻に最も近い画像を選んで読み込む。
+        let mut coloring_image_select_time = Duration::ZERO;
+        let mut load_image_time = Duration::ZERO;
+        let mut camera_frames: Vec<CameraFrame> = Vec::with_capacity(cameras.len());
+        for camera in &cameras {
+            let select_start = Instant::now();
+            let metadata = find_nearest_image_frame(
+                &camera.frames,
                 current_frame_mid_time,
-            ),
+                max_image_time_diff_sec,
+            )
+            .cloned();
+            coloring_image_select_time += select_start.elapsed();
+
+            let load_start = Instant::now();
+            let rgb = match &metadata {
+                Some(metadata) => Some(load_rgb_image(
+                    &std::path::Path::new(camera.setup.image_dir).join(&metadata.file_name),
+                )?),
+                None => None,
+            };
+            load_image_time += load_start.elapsed();
+
+            let image = match (&metadata, rgb) {
+                (Some(metadata), Some(rgb)) => {
+                    log::debug!(
+                        "Frame {i} [image {}] {} lidar_mid={:.6} image_time={:.6} \
+                         delta={:+.3} ms size={}x{}",
+                        camera.setup.name,
+                        metadata.file_name,
+                        current_frame_mid_time,
+                        metadata.timestamp_sec,
+                        (metadata.timestamp_sec - current_frame_mid_time) * 1000.0,
+                        rgb.width(),
+                        rgb.height(),
+                    );
+                    if (rgb.width(), rgb.height()) != (metadata.width, metadata.height) {
+                        log::warn!(
+                            "Frame {i}: {} image {} is {}x{} but its metadata says {}x{}",
+                            camera.setup.name,
+                            metadata.file_name,
+                            rgb.width(),
+                            rgb.height(),
+                            metadata.width,
+                            metadata.height,
+                        );
+                    }
+                    let intrinsics = camera
+                        .setup
+                        .calibration
+                        .intrinsics_for_image_size(rgb.width(), rgb.height())?;
+                    Some((rgb, intrinsics))
+                }
+                _ => {
+                    log::debug!(
+                        "Frame {i} [image {}] no image within {:.0} ms of lidar_mid={:.6}",
+                        camera.setup.name,
+                        max_image_time_diff_sec * 1000.0,
+                        current_frame_mid_time,
+                    );
+                    None
+                }
+            };
+            camera_frames.push(CameraFrame { metadata, image });
         }
 
         let imu_sample_count = count_imu_samples_in_time_range(
@@ -1283,53 +1343,63 @@ fn main() -> Result<()> {
         // 輝度が一致するように状態を補正する。残差は画像時刻で評価するが、更新するのは
         // LiDAR フレーム開始時刻の 15 次元状態。以後の処理（色付け・マップ更新・次の IMU
         // 予測）はすべてこの更新後の状態を使う。GlobalMap はこのフレームの点を入れる前の状態。
+        // カメラは設定の順に 1 台ずつ処理する。前のカメラの補正後の状態（と共分散）が、次の
+        // カメラの事前分布になる（観測が独立とみなせるときの逐次更新）。キーフレームはカメラごと。
         let visual_alignment_start = Instant::now();
-        let mut visual_alignment_log = VisualAlignmentLog::default();
-        if !visual_alignment_enabled {
-            visual_alignment_log.status = "disabled".into();
-        } else if !map_update_allowed {
-            visual_alignment_log.status = "lidar_rejected".into();
-        } else if let (Some(metadata), Some(rgb)) = (selected_image, selected_rgb_image.as_ref()) {
-            let camera = CameraIntrinsics::for_image_size(rgb.width(), rgb.height())?;
-            visual_alignment_log = visual_aligner.process_frame(
-                filter,
-                &VisualFrame {
-                    imu: &imu_data,
-                    frame_start_time: current_frame_start_time,
-                    image_time: metadata.timestamp_sec,
-                    frame_index: i as u64,
-                    rgb,
-                    camera: &camera,
-                    camera_from_lidar: &camera_from_lidar,
-                    frame_points: &deskewed_points,
-                    planar_map: &slam_map.global_voxel_map.voxel_map,
-                    planar_blocks: slam_map.global_voxel_map.block_index(),
-                },
+        let mut visual_alignment_logs: Vec<VisualAlignmentLog> = Vec::with_capacity(cameras.len());
+        // 各カメラの画像位置合わせの後の LiDAR 姿勢（registration_results 用）。
+        let mut poses_after_visual: Vec<Matrix4<f64>> = Vec::with_capacity(cameras.len());
+        for (camera, camera_frame) in cameras.iter_mut().zip(&camera_frames) {
+            let mut log = VisualAlignmentLog::default();
+            if !visual_alignment_enabled {
+                log.status = "disabled".into();
+            } else if !map_update_allowed {
+                log.status = "lidar_rejected".into();
+            } else if let (Some(metadata), Some((rgb, intrinsics))) =
+                (camera_frame.metadata.as_ref(), camera_frame.image.as_ref())
+            {
+                log = camera.aligner.process_frame(
+                    filter,
+                    &VisualFrame {
+                        imu: &imu_data,
+                        frame_start_time: current_frame_start_time,
+                        image_time: metadata.timestamp_sec,
+                        frame_index: i as u64,
+                        rgb,
+                        camera: intrinsics,
+                        camera_from_lidar: &camera.camera_from_lidar,
+                        frame_points: &deskewed_points,
+                        planar_map: &slam_map.global_voxel_map.voxel_map,
+                        planar_blocks: slam_map.global_voxel_map.block_index(),
+                    },
+                );
+            } else {
+                log.status = "no_image".into();
+            }
+            log::debug!(
+                "Frame {i} [visual {}] status={} patches={} (visible={} occluded={}) \
+                 rmse={}->{} | keyframe={} age={} points={} visible_ratio={} failures={} \
+                 event={} new_points={}",
+                camera.setup.name,
+                log.status,
+                log.matched_patches,
+                log.visible_patches,
+                log.occluded_patches,
+                format_optional(log.initial_rmse, 3),
+                format_optional(log.final_rmse, 3),
+                log.keyframe_frame_index
+                    .map_or_else(|| "-".to_string(), |index| index.to_string()),
+                log.keyframe_age_frames,
+                log.keyframe_points,
+                format_optional(log.visible_ratio, 3),
+                log.consecutive_failures,
+                log.keyframe_event,
+                log.new_keyframe_points,
             );
-        } else {
-            visual_alignment_log.status = "no_image".into();
+            visual_alignment_logs.push(log);
+            poses_after_visual.push(filter.lidar_pose());
         }
         let visual_alignment_time = visual_alignment_start.elapsed();
-        log::debug!(
-            "Frame {i} [visual] status={} patches={} (visible={} occluded={}) \
-             rmse={}->{} | keyframe={} age={} points={} visible_ratio={} failures={} \
-             event={} new_points={}",
-            visual_alignment_log.status,
-            visual_alignment_log.matched_patches,
-            visual_alignment_log.visible_patches,
-            visual_alignment_log.occluded_patches,
-            format_optional(visual_alignment_log.initial_rmse, 3),
-            format_optional(visual_alignment_log.final_rmse, 3),
-            visual_alignment_log
-                .keyframe_frame_index
-                .map_or_else(|| "-".to_string(), |index| index.to_string()),
-            visual_alignment_log.keyframe_age_frames,
-            visual_alignment_log.keyframe_points,
-            format_optional(visual_alignment_log.visible_ratio, 3),
-            visual_alignment_log.consecutive_failures,
-            visual_alignment_log.keyframe_event,
-            visual_alignment_log.new_keyframe_points,
-        );
         // Keep geometric filtering and map insertion at the SAME final pose.
         let final_lidar_pose = filter.lidar_pose().cast::<f32>();
         r_mat = final_lidar_pose.fixed_view::<3, 3>(0, 0).into_owned();
@@ -1378,117 +1448,122 @@ fn main() -> Result<()> {
         );
 
         // --- Colorize the registered frame ---
+        // カメラごとに、画像時刻の名目状態と LiDAR 姿勢・カメラ姿勢・カメラの動きを求める
+        // （状態はカメラの動き＝ブレ量の予測にも使う）。
         let coloring_image_pose_start = Instant::now();
-        // 画像時刻の名目状態と LiDAR 姿勢（状態はカメラの動き＝ブレ量の予測にも使う）。
-        let image_state_and_pose: Option<(NavState, Matrix4<f64>)> =
-            if let (Some(metadata), Some(_)) = (selected_image, selected_rgb_image.as_ref()) {
+        let image_poses: Vec<Option<CameraImagePose>> = cameras
+            .iter()
+            .zip(&camera_frames)
+            .map(|(camera, camera_frame)| {
+                let (Some(metadata), Some(_)) =
+                    (camera_frame.metadata.as_ref(), camera_frame.image.as_ref())
+                else {
+                    return None;
+                };
                 let image_time = metadata.timestamp_sec;
-
                 let imu_covers_interval = imu_data
                     .first()
                     .is_some_and(|s| s.timestamp <= current_frame_start_time)
                     && imu_data.last().is_some_and(|s| s.timestamp >= image_time);
-
                 if image_time < current_frame_start_time || !imu_covers_interval {
-                    log::warn!("Frame {i}: cannot predict image pose at {:.9}", image_time,);
-                    None
-                } else {
-                    // 共分散は触らず、名目状態（バイアス補正済み）だけを画像時刻まで進める。
-                    let image_state =
-                        filter.predict_nominal(&imu_data, current_frame_start_time, image_time);
-                    let pose = filter.lidar_pose_of(&image_state);
-                    Some((image_state, pose))
+                    log::warn!(
+                        "Frame {i}: cannot predict {} image pose at {:.9}",
+                        camera.setup.name,
+                        image_time,
+                    );
+                    return None;
                 }
-            } else {
-                None
-            };
-        let lidar_pose_at_image_time: Option<Matrix4<f64>> =
-            image_state_and_pose.as_ref().map(|(_, pose)| *pose);
-        // 画像時刻のカメラの角速度・速度（カメラ座標）。色付けのブレ量の予測に使う。
-        let camera_motion = match (image_state_and_pose.as_ref(), selected_image) {
-            (Some((image_state, _)), Some(metadata)) => camera_motion_at(
-                &imu_data,
-                &filter.imu_model,
-                image_state,
-                &filter.imu_origin_in_lidar,
-                &camera_from_lidar,
-                metadata.timestamp_sec,
-                CAMERA_MOTION_HALF_WINDOW_S,
-            ),
-            _ => None,
-        };
-
-        let camera_from_world_at_image: Option<Matrix4<f64>> = lidar_pose_at_image_time
-            .as_ref()
-            .and_then(|world_from_lidar| {
-                world_from_lidar
-                    .try_inverse()
-                    .map(|lidar_from_world| camera_from_lidar * lidar_from_world)
-            });
-
-        let coloring_image_pose_time = coloring_image_pose_start.elapsed();
-        if let Some(transform) = &camera_from_world_at_image {
-            log::trace!("Frame {i}: camera_from_world_at_image=\n{}", transform);
-        }
-
-        let coloring_projection_start = Instant::now();
-        let projected_pixels = if let (Some(rgb_image), Some(camera_from_world)) = (
-            selected_rgb_image.as_ref(),
-            camera_from_world_at_image.as_ref(),
-        ) {
-            let intrinsics =
-                CameraIntrinsics::for_image_size(rgb_image.width(), rgb_image.height())?;
-
-            // 開始時刻基準の点群 → 世界座標 → 画像時刻のカメラ座標。
-            let camera_from_lidar_start =
-                camera_from_world * current_frame_info.current_global_pose;
-
-            let pixels: Vec<Option<(u32, u32)>> = deskewed_points
-                .iter()
-                .map(|point| {
-                    let camera_point =
-                        camera_from_lidar_start.transform_point(&point.cast::<f64>());
-
-                    project_camera_point(&camera_point, &intrinsics)
+                // 共分散は触らず、名目状態（バイアス補正済み）だけを画像時刻まで進める。
+                let image_state: NavState =
+                    filter.predict_nominal(&imu_data, current_frame_start_time, image_time);
+                let lidar_pose = filter.lidar_pose_of(&image_state);
+                let camera_from_world = camera.camera_from_lidar * lidar_pose.try_inverse()?;
+                let motion = camera_motion_at(
+                    &imu_data,
+                    &filter.imu_model,
+                    &image_state,
+                    &filter.imu_origin_in_lidar,
+                    &camera.camera_from_lidar,
+                    image_time,
+                    CAMERA_MOTION_HALF_WINDOW_S,
+                );
+                log::trace!(
+                    "Frame {i}: {} camera_from_world_at_image=\n{}",
+                    camera.setup.name,
+                    camera_from_world
+                );
+                Some(CameraImagePose {
+                    lidar_pose,
+                    camera_from_world,
+                    motion,
                 })
-                .collect();
-            Some(pixels)
-        } else {
-            None
-        };
+            })
+            .collect();
+        let coloring_image_pose_time = coloring_image_pose_start.elapsed();
+
+        // 開始時刻基準の点群 → 世界座標 → 画像時刻のカメラ座標で投影し、カメラごとに画素の色を取る。
+        let coloring_projection_start = Instant::now();
+        let point_samples: Vec<Option<Vec<Option<PixelSample>>>> = camera_frames
+            .iter()
+            .zip(&image_poses)
+            .map(|(camera_frame, image_pose)| {
+                let ((rgb, intrinsics), image_pose) =
+                    (camera_frame.image.as_ref()?, image_pose.as_ref()?);
+                let camera_from_lidar_start =
+                    image_pose.camera_from_world * current_frame_info.current_global_pose;
+                Some(sample_point_colors(
+                    &deskewed_points,
+                    &camera_from_lidar_start,
+                    intrinsics,
+                    rgb,
+                ))
+            })
+            .collect();
         let coloring_projection_time = coloring_projection_start.elapsed();
 
+        // 2 台に写った点は、光軸に近い方のカメラの色を使う（色は混ぜない）。
         let coloring_colorize_start = Instant::now();
+        let frame_point_colors =
+            pick_point_colors(&point_samples, deskewed_points.len(), |_, _| true);
         let colored_world_points = colorize_world_points(
             &deskewed_points,
             &current_frame_info.current_global_pose,
-            selected_rgb_image.as_ref(),
-            projected_pixels.as_deref(),
+            Some(&frame_point_colors),
         )?;
         let coloring_colorize_time = coloring_colorize_start.elapsed();
 
         if log::log_enabled!(log::Level::Debug) {
-            let image_pose_text = match (selected_image, lidar_pose_at_image_time.as_ref()) {
-                (Some(metadata), Some(pose)) => format!(
-                    "image_pose dt={:.1} ms pos=[{:.3}, {:.3}, {:.3}]",
-                    (metadata.timestamp_sec - current_frame_start_time) * 1000.0,
-                    pose[(0, 3)],
-                    pose[(1, 3)],
-                    pose[(2, 3)],
-                ),
-                _ => "image_pose -".to_string(),
-            };
-            let projected_count = projected_pixels
-                .as_ref()
-                .map_or(0, |pixels| pixels.iter().flatten().count());
+            for (((camera, camera_frame), image_pose), samples) in cameras
+                .iter()
+                .zip(&camera_frames)
+                .zip(&image_poses)
+                .zip(&point_samples)
+            {
+                let image_pose_text = match (camera_frame.metadata.as_ref(), image_pose.as_ref()) {
+                    (Some(metadata), Some(image_pose)) => format!(
+                        "image_pose dt={:.1} ms pos=[{:.3}, {:.3}, {:.3}]",
+                        (metadata.timestamp_sec - current_frame_start_time) * 1000.0,
+                        image_pose.lidar_pose[(0, 3)],
+                        image_pose.lidar_pose[(1, 3)],
+                        image_pose.lidar_pose[(2, 3)],
+                    ),
+                    _ => "image_pose -".to_string(),
+                };
+                let projected_count = samples
+                    .as_ref()
+                    .map_or(0, |samples| samples.iter().flatten().count());
+                log::debug!(
+                    "Frame {i} [project {}] {image_pose_text} | projected={projected_count}/{}",
+                    camera.setup.name,
+                    deskewed_points.len(),
+                );
+            }
             let colored_count = colored_world_points
                 .iter()
                 .filter(|point| point.rgb.is_some())
                 .count();
             log::debug!(
-                "Frame {i} [project] {image_pose_text} | projected={projected_count}/{} \
-                 colored={colored_count}/{}",
-                deskewed_points.len(),
+                "Frame {i} [project] colored={colored_count}/{} (all cameras)",
                 colored_world_points.len(),
             );
         }
@@ -1548,53 +1623,63 @@ fn main() -> Result<()> {
         let global_filter_time = global_filter_start.elapsed();
 
         // --- GlobalMap に付ける色の選択（ベストビュー方式） ---
-        // 画像が選べないフレーム（画像なし・姿勢なし・暗すぎ・白飛び・ブレすぎ）は
-        // LiDAR の位置合わせとマップ更新だけ行い、色は一切付けない。
+        // カメラごとに観測を作り、同じ点を 2 台が写していればスコアの高い方を残す。
+        // 画像が選べないカメラ（画像なし・姿勢なし・暗すぎ・白飛び・ブレすぎ）は観測を出さない。
+        // どのカメラも観測を出さないフレームは LiDAR の位置合わせとマップ更新だけ行い、色は付けない。
         let coloring_global_rgb_start = Instant::now();
-        let mut coloring_log = ColoringLog::default();
-        let global_source_rgb: Option<Vec<Option<ColorObservation>>> = match (
-            map_update_allowed,
-            selected_rgb_image.as_ref(),
-            camera_from_world_at_image.as_ref(),
-        ) {
-            (false, _, _) => {
-                coloring_log.status = "lidar_rejected".into();
-                None
-            }
-            (true, None, _) => {
-                coloring_log.status = "no_image".into();
-                None
-            }
-            (true, Some(_), None) => {
-                coloring_log.status = "no_image_pose".into();
-                None
-            }
-            (true, Some(rgb_image), Some(camera_from_world)) => {
-                let intrinsics =
-                    CameraIntrinsics::for_image_size(rgb_image.width(), rgb_image.height())?;
+        let mut coloring_logs: Vec<ColoringLog> = Vec::with_capacity(cameras.len());
+        let mut camera_observations: Vec<Option<Vec<Option<ColorObservation>>>> =
+            Vec::with_capacity(cameras.len());
+        for (camera_frame, image_pose) in camera_frames.iter().zip(&image_poses) {
+            let mut coloring_log = ColoringLog::default();
+            let observations = match (
+                map_update_allowed,
+                camera_frame.image.as_ref(),
+                image_pose.as_ref(),
+            ) {
+                (false, _, _) => {
+                    coloring_log.status = "lidar_rejected".into();
+                    None
+                }
+                (true, None, _) => {
+                    coloring_log.status = "no_image".into();
+                    None
+                }
+                (true, Some(_), None) => {
+                    coloring_log.status = "no_image_pose".into();
+                    None
+                }
+                (true, Some((rgb_image, intrinsics)), Some(image_pose)) => {
+                    // LiDARフレーム開始時の座標 → 画像撮影時のカメラ座標
+                    let camera_from_lidar_start =
+                        image_pose.camera_from_world * current_frame_info.current_global_pose;
 
-                // LiDARフレーム開始時の座標 → 画像撮影時のカメラ座標
-                let camera_from_lidar_start =
-                    camera_from_world * current_frame_info.current_global_pose;
-
-                let selection = select_frame_colors(
-                    &color_selection_config,
-                    &FrameColorInput {
-                        image: rgb_image,
-                        camera: &intrinsics,
-                        camera_from_lidar_start: &camera_from_lidar_start,
-                        world_from_lidar_start: &current_frame_info.current_global_pose,
-                        points: &global_source_points,
-                        normals: &global_source_normals,
-                        motion: camera_motion.as_ref(),
-                        map: &slam_map.global_voxel_map.voxel_map,
-                        map_voxel_size: slam_map.global_voxel_map.config.index_voxel_size,
-                    },
-                );
-                coloring_log = selection.report;
-                selection.observations
-            }
-        };
+                    let selection = select_frame_colors(
+                        &color_selection_config,
+                        &FrameColorInput {
+                            image: rgb_image,
+                            camera: intrinsics,
+                            camera_from_lidar_start: &camera_from_lidar_start,
+                            world_from_lidar_start: &current_frame_info.current_global_pose,
+                            points: &global_source_points,
+                            normals: &global_source_normals,
+                            motion: image_pose.motion.as_ref(),
+                            map: &slam_map.global_voxel_map.voxel_map,
+                            map_voxel_size: slam_map.global_voxel_map.config.index_voxel_size,
+                        },
+                    );
+                    coloring_log = selection.report;
+                    selection.observations
+                }
+            };
+            coloring_logs.push(coloring_log);
+            camera_observations.push(observations);
+        }
+        let (global_source_rgb, merged_counts) =
+            merge_color_observations(&camera_observations, global_source_points.len());
+        for (coloring_log, merged) in coloring_logs.iter_mut().zip(merged_counts) {
+            coloring_log.merged_observations = merged;
+        }
         let coloring_global_rgb_time = coloring_global_rgb_start.elapsed();
 
         let global_map_update_start = Instant::now();
@@ -1611,7 +1696,7 @@ fn main() -> Result<()> {
             Default::default()
         };
         let global_map_update_time = global_map_update_start.elapsed();
-        coloring_log.color_updates = global_update_stats.color_updates;
+        let color_updates = global_update_stats.color_updates;
 
         let delayed_surface_start = Instant::now();
         let delayed_surface_stats = slam_map.global_voxel_map.classify_delayed_surface_voxels(
@@ -1641,34 +1726,39 @@ fn main() -> Result<()> {
 
         // --- 最終の色付き点群の候補として貯める（使う点は最後に区画ごとに選ぶ） ---
         // LiDAR の位置合わせが採用され、画像の質の判定（暗すぎ・白飛び・ブレすぎ）を通った
-        // フレームだけを使う。白飛びした画素の点は入れない。
+        // カメラの色だけを使う。白飛びした画素は使わず、2 台に写った点は光軸に近い方の色にする
+        // （近い方が白飛びなら、もう 1 台の色）。
         let coloring_dense_map_start = Instant::now();
-        let dense_frame_ok = map_update_allowed
-            && match coloring_log.status.as_str() {
-                "colored" | "no_candidates" => true,
-                "too_blurry" => !DENSE_COLOR_SKIP_BLURRY_FRAMES,
-                _ => false,
-            };
-        let dense_points_stored = match (dense_frame_ok, camera_from_world_at_image.as_ref()) {
-            (true, Some(_)) => {
-                let unsaturated: Vec<ColoredPoint> = colored_world_points
-                    .iter()
-                    .filter(|point| {
-                        point.rgb.is_some_and(|rgb| {
-                            rgb.iter()
-                                .all(|&value| value < color_selection_config.saturation_level)
-                        })
-                    })
-                    .cloned()
-                    .collect();
-                let points =
-                    voxel_downsample_colored_points(&unsaturated, FRAME_COLORED_CLOUD_VOXEL_SIZE);
-                dense_color_map.insert_frame(i as u64, &points)
-            }
-            _ => 0,
+        let dense_camera_ok: Vec<bool> = coloring_logs
+            .iter()
+            .map(|coloring_log| {
+                map_update_allowed
+                    && match coloring_log.status.as_str() {
+                        "colored" | "no_candidates" => true,
+                        "too_blurry" => !DENSE_COLOR_SKIP_BLURRY_FRAMES,
+                        _ => false,
+                    }
+            })
+            .collect();
+        let dense_frame_ok = dense_camera_ok.iter().any(|&ok| ok);
+        let dense_points_stored = if dense_frame_ok {
+            let saturation_level = color_selection_config.saturation_level;
+            let dense_colors =
+                pick_point_colors(&point_samples, deskewed_points.len(), |camera, sample| {
+                    dense_camera_ok[camera] && sample.rgb.iter().all(|&v| v < saturation_level)
+                });
+            let dense_points = colorize_world_points(
+                &deskewed_points,
+                &current_frame_info.current_global_pose,
+                Some(&dense_colors),
+            )?;
+            let points =
+                voxel_downsample_colored_points(&dense_points, FRAME_COLORED_CLOUD_VOXEL_SIZE);
+            dense_color_map.insert_frame(i as u64, &points)
+        } else {
+            0
         };
         let coloring_dense_map_time = coloring_dense_map_start.elapsed();
-        coloring_log.dense_points_stored = dense_points_stored;
 
         prev_frame_start_time = current_frame_start_time;
 
@@ -1734,23 +1824,29 @@ fn main() -> Result<()> {
             delayed_surface_stats.non_planar,
             delayed_surface_stats.unknown,
         );
+        for (camera, coloring_log) in cameras.iter().zip(&coloring_logs) {
+            log::debug!(
+                "Frame {i} [color {}] status={} exposure_ratio={} (samples={}) median_blur={} px \
+                 |w|={} deg/s saturated={} | candidates={} observations={} merged={} \
+                 (rejected: saturated={} oblique={} blurry={})",
+                camera.setup.name,
+                coloring_log.status,
+                format_optional(coloring_log.exposure_ratio, 3),
+                coloring_log.exposure_samples,
+                format_optional(coloring_log.median_blur_px, 2),
+                format_optional(coloring_log.angular_speed_deg_s, 1),
+                format_optional(coloring_log.saturated_ratio, 3),
+                coloring_log.candidates,
+                coloring_log.observations,
+                coloring_log.merged_observations,
+                coloring_log.rejected_saturated,
+                coloring_log.rejected_oblique,
+                coloring_log.rejected_blurry,
+            );
+        }
         log::debug!(
-            "Frame {i} [color] status={} exposure_ratio={} (samples={}) median_blur={} px \
-             |w|={} deg/s saturated={} | candidates={} observations={} \
-             (rejected: saturated={} oblique={} blurry={}) color_updates={} | \
-             dense ok={dense_frame_ok} stored={dense_points_stored}",
-            coloring_log.status,
-            format_optional(coloring_log.exposure_ratio, 3),
-            coloring_log.exposure_samples,
-            format_optional(coloring_log.median_blur_px, 2),
-            format_optional(coloring_log.angular_speed_deg_s, 1),
-            format_optional(coloring_log.saturated_ratio, 3),
-            coloring_log.candidates,
-            coloring_log.observations,
-            coloring_log.rejected_saturated,
-            coloring_log.rejected_oblique,
-            coloring_log.rejected_blurry,
-            coloring_log.color_updates,
+            "Frame {i} [color] color_updates={color_updates} | dense ok={dense_frame_ok} \
+             stored={dense_points_stored}"
         );
         log_frame_timing(i, &timing);
 
@@ -1786,16 +1882,32 @@ fn main() -> Result<()> {
                 correspondence_count: final_correspondence_count,
                 pose: RegistrationPose::from_matrix(&lidar_registered_pose),
             },
-            image: ImageRegistrationResult {
-                status: visual_alignment_log.status.clone(),
-                update_applied: visual_alignment_log.update_applied,
-                initial_rmse: visual_alignment_log.initial_rmse,
-                final_rmse: visual_alignment_log.final_rmse,
-                matched_patches: visual_alignment_log.matched_patches,
-                image_file_name: selected_image.map(|metadata| metadata.file_name.clone()),
-                image_timestamp_sec: selected_image.map(|metadata| metadata.timestamp_sec),
-                pose: RegistrationPose::from_matrix(&new_global_pose),
-            },
+            images: cameras
+                .iter()
+                .zip(&camera_frames)
+                .zip(&visual_alignment_logs)
+                .zip(&poses_after_visual)
+                .map(
+                    |(((camera, camera_frame), log), pose)| ImageRegistrationResult {
+                        camera: camera.setup.name.to_string(),
+                        status: log.status.clone(),
+                        update_applied: log.update_applied,
+                        initial_rmse: log.initial_rmse,
+                        final_rmse: log.final_rmse,
+                        matched_patches: log.matched_patches,
+                        image_file_name: camera_frame
+                            .metadata
+                            .as_ref()
+                            .map(|metadata| metadata.file_name.clone()),
+                        image_timestamp_sec: camera_frame
+                            .metadata
+                            .as_ref()
+                            .map(|metadata| metadata.timestamp_sec),
+                        pose: RegistrationPose::from_matrix(pose),
+                    },
+                )
+                .collect(),
+            final_pose: RegistrationPose::from_matrix(&new_global_pose),
             colored_cloud_file,
             colored_cloud_points: frame_colored_cloud.len(),
         });
@@ -1820,7 +1932,29 @@ fn main() -> Result<()> {
             pose_y: new_pos.y,
             pose_z: new_pos.z,
             timing,
-            visual_alignment: visual_alignment_log,
+            cameras: cameras
+                .iter()
+                .zip(&camera_frames)
+                .zip(visual_alignment_logs)
+                .zip(coloring_logs)
+                .map(
+                    |(((camera, camera_frame), visual_alignment), coloring)| CameraFrameLog {
+                        camera: camera.setup.name.to_string(),
+                        image_file_name: camera_frame
+                            .metadata
+                            .as_ref()
+                            .map(|metadata| metadata.file_name.clone()),
+                        image_timestamp_sec: camera_frame
+                            .metadata
+                            .as_ref()
+                            .map(|metadata| metadata.timestamp_sec),
+                        visual_alignment,
+                        coloring,
+                    },
+                )
+                .collect(),
+            color_updates,
+            dense_points_stored,
             eskf_update_applied,
             gyro_bias_radps: filter.state.bg.into(),
             accel_bias_mps2: filter.state.ba.into(),
@@ -1831,7 +1965,6 @@ fn main() -> Result<()> {
             gyro_bias_std_radps: covariance_summary.gyro_bias_radps,
             accel_bias_std_mps2: covariance_summary.accel_bias_mps2,
             eskf_prior_cost,
-            coloring: coloring_log,
         });
         if let Some(frame) = frame_logs.last() {
             log_frame_summary(
@@ -2112,10 +2245,11 @@ struct FrameSummaryContext<'a> {
     z_recovery: bool,
 }
 
-/// 1 フレームの結果を 4 行で表示する（info）。
+/// 1 フレームの結果を表示する（info）。
 ///
-/// 1 行目は処理時間と点数、2〜4 行目は LiDAR 位置合わせ / 画像位置合わせ / 色付け。
-/// 2〜4 行目は `|` 区切りの列をそろえてあり、RMSE などを縦に見比べられる。
+/// 1 行目は処理時間と点数、2 行目は LiDAR 位置合わせ、続いてカメラごとに画像位置合わせと
+/// 色付けを 1 行ずつ、最後に全カメラをまとめた地図の色の更新。
+/// 2 行目以降は `|` 区切りの列をそろえてあり、RMSE などを縦に見比べられる。
 fn log_frame_summary(frame: &FrameLog, context: &FrameSummaryContext) {
     if !log::log_enabled!(log::Level::Info) {
         return;
@@ -2169,7 +2303,8 @@ fn log_frame_summary(frame: &FrameLog, context: &FrameSummaryContext) {
         "correction -".to_string()
     };
     log::info!(
-        "  LiDAR {:<10} {:<22} | {:<25} | {:<24} | {}",
+        "  {:<13} {:<10} {:<22} | {:<25} | {:<24} | {}",
+        "LiDAR",
         context.lidar_status,
         lidar_rmse,
         lidar_correspondences,
@@ -2177,67 +2312,84 @@ fn log_frame_summary(frame: &FrameLog, context: &FrameSummaryContext) {
         lidar_correction,
     );
 
-    // 画像位置合わせ。RMSE は輝度 0..255（パッチ平均除去後）、補正量は反映したときだけ。
-    let visual = &frame.visual_alignment;
-    let image_rmse = match (visual.initial_rmse, visual.final_rmse) {
-        (Some(initial), Some(final_rmse)) => format!("RMSE {initial:>6.2} -> {final_rmse:>6.2}"),
-        (Some(initial), None) => format!("RMSE {initial:>6.2}"),
-        _ => "RMSE -".to_string(),
-    };
-    let image_patches = if visual.matched_patches == 0 && visual.visible_patches == 0 {
-        "-".to_string()
-    } else {
-        format!(
-            "patches {}/{} occl {}",
-            visual.matched_patches, visual.visible_patches, visual.occluded_patches,
-        )
-    };
-    let image_keyframe = match visual.keyframe_frame_index {
-        Some(index) => format!(
-            "KF #{index} age {}{}",
-            visual.keyframe_age_frames,
-            visual
-                .visible_ratio
-                .map_or_else(String::new, |ratio| format!(" vis {ratio:.2}")),
-        ),
-        None => "KF -".to_string(),
-    };
-    let image_correction = if visual.update_applied {
-        format!(
-            "correction {:.4} m {:.3} deg",
-            visual.translation_correction_m, visual.rotation_correction_deg,
-        )
-    } else {
-        "correction -".to_string()
-    };
-    let keyframe_event = if visual.keyframe_event == "none" {
-        String::new()
-    } else {
-        format!(" | KF {}", visual.keyframe_event)
-    };
-    log::info!(
-        "  image {:<10} {:<22} | {:<25} | {:<24} | {}{}",
-        visual.status,
-        image_rmse,
-        image_patches,
-        image_keyframe,
-        image_correction,
-        keyframe_event,
-    );
+    for camera in &frame.cameras {
+        // 画像位置合わせ。RMSE は輝度 0..255（パッチ平均除去後）、補正量は反映したときだけ。
+        let visual = &camera.visual_alignment;
+        let image_rmse = match (visual.initial_rmse, visual.final_rmse) {
+            (Some(initial), Some(final_rmse)) => {
+                format!("RMSE {initial:>6.2} -> {final_rmse:>6.2}")
+            }
+            (Some(initial), None) => format!("RMSE {initial:>6.2}"),
+            _ => "RMSE -".to_string(),
+        };
+        let image_patches = if visual.matched_patches == 0 && visual.visible_patches == 0 {
+            "-".to_string()
+        } else {
+            format!(
+                "patches {}/{} occl {}",
+                visual.matched_patches, visual.visible_patches, visual.occluded_patches,
+            )
+        };
+        let image_keyframe = match visual.keyframe_frame_index {
+            Some(index) => format!(
+                "KF #{index} age {}{}",
+                visual.keyframe_age_frames,
+                visual
+                    .visible_ratio
+                    .map_or_else(String::new, |ratio| format!(" vis {ratio:.2}")),
+            ),
+            None => "KF -".to_string(),
+        };
+        let image_correction = if visual.update_applied {
+            format!(
+                "correction {:.4} m {:.3} deg",
+                visual.translation_correction_m, visual.rotation_correction_deg,
+            )
+        } else {
+            "correction -".to_string()
+        };
+        let keyframe_event = if visual.keyframe_event == "none" {
+            String::new()
+        } else {
+            format!(" | KF {}", visual.keyframe_event)
+        };
+        log::info!(
+            "  {:<13} {:<10} {:<22} | {:<25} | {:<24} | {}{}",
+            format!("{} image", camera.camera),
+            visual.status,
+            image_rmse,
+            image_patches,
+            image_keyframe,
+            image_correction,
+            keyframe_event,
+        );
 
-    // GlobalMap の色付け（ベストビュー方式）と、最終の色付き点群に貯めた点。
-    let coloring = &frame.coloring;
+        // GlobalMap の色付け（ベストビュー方式）。merged は 2 台の観測をまとめて残った数。
+        let coloring = &camera.coloring;
+        log::info!(
+            "  {:<13} {:<10} {:<22} | {:<25} | {:<24} | exposure {} blur {} px",
+            format!("{} color", camera.camera),
+            coloring.status,
+            format!(
+                "obs {:>5} / cand {:>5}",
+                coloring.observations, coloring.candidates
+            ),
+            format!("merged {:>5}", coloring.merged_observations),
+            format!(
+                "|w| {} deg/s",
+                format_optional(coloring.angular_speed_deg_s, 1)
+            ),
+            format_optional(coloring.exposure_ratio, 3),
+            format_optional(coloring.median_blur_px, 2),
+        );
+    }
+
+    // 全カメラをまとめた GlobalMap の色の更新と、最終の色付き点群に貯めた点。
     log::info!(
-        "  color {:<10} {:<22} | {:<25} | {:<24} | exposure {} blur {} px",
-        coloring.status,
-        format!(
-            "obs {:>5} / cand {:>5}",
-            coloring.observations, coloring.candidates
-        ),
-        format!("GlobalMap updates {:>5}", coloring.color_updates),
-        format!("dense +{}", coloring.dense_points_stored),
-        format_optional(coloring.exposure_ratio, 3),
-        format_optional(coloring.median_blur_px, 2),
+        "  {:<13} GlobalMap color updates {} | dense +{}",
+        "map",
+        frame.color_updates,
+        frame.dense_points_stored,
     );
 }
 
@@ -2352,27 +2504,27 @@ fn format_value_stats(values: &[f64], precision: usize) -> String {
     }
 }
 
-/// 全フレームの画像位置合わせ RMSE と LiDAR 位置合わせ RMSE を横並びで集計表示する。
+/// 全フレームの LiDAR 位置合わせ RMSE と、カメラごとの画像位置合わせ RMSE を集計表示する。
 /// 最後の `Image time offset evaluation:` 行は、オフセット掃引で比較するための 1 行要約。
 fn log_rmse_summary(frame_logs: &[FrameLog], image_time_offset_sec: f64) {
     if frame_logs.is_empty() {
         return;
     }
-    let collect = |applied_only: bool, get: fn(&VisualAlignmentLog) -> Option<f64>| -> Vec<f64> {
+    // camera が None なら全カメラ分をまとめて集める。
+    let collect = |camera: Option<&str>,
+                   applied_only: bool,
+                   get: fn(&VisualAlignmentLog) -> Option<f64>|
+     -> Vec<f64> {
         frame_logs
             .iter()
+            .flat_map(|log| log.cameras.iter())
+            .filter(|log| camera.is_none_or(|name| log.camera == name))
             .map(|log| &log.visual_alignment)
             .filter(|visual| !applied_only || visual.update_applied)
             .filter_map(get)
             .filter(|value| value.is_finite())
             .collect()
     };
-    let visual_initial = collect(false, |v| v.initial_rmse);
-    let visual_final = collect(false, |v| v.final_rmse);
-    let visual_applied_initial = collect(true, |v| v.initial_rmse);
-    let visual_applied_final = collect(true, |v| v.final_rmse);
-    let translation = collect(true, |v| Some(v.translation_correction_m));
-    let rotation = collect(true, |v| Some(v.rotation_correction_deg));
     let lidar_all: Vec<f64> = frame_logs
         .iter()
         .filter_map(|log| log.rmse)
@@ -2385,73 +2537,106 @@ fn log_rmse_summary(frame_logs: &[FrameLog], image_time_offset_sec: f64) {
         .map(f64::from)
         .collect();
 
-    let rows = [
-        (
-            "initial (all evaluated)",
-            format_value_stats(&visual_initial, 3),
-            "final (all evaluated)",
-            format_value_stats(&lidar_all, 5),
-        ),
-        (
-            "final (all evaluated)",
-            format_value_stats(&visual_final, 3),
-            "final (icp_ok)",
-            format_value_stats(&lidar_ok, 5),
-        ),
-        (
-            "initial (update applied)",
-            format_value_stats(&visual_applied_initial, 3),
-            "",
-            String::new(),
-        ),
-        (
-            "final (update applied)",
-            format_value_stats(&visual_applied_final, 3),
-            "",
-            String::new(),
-        ),
-    ];
     log::info!(
-        "RMSE summary for {} frames (image time offset {:+.3} ms): \
-         image alignment [gray 0..255] | LiDAR ICP [m]",
+        "RMSE summary for {} frames (image time offset {:+.3} ms)",
         frame_logs.len(),
         image_time_offset_sec * 1000.0,
     );
-    for (visual_label, visual, lidar_label, lidar) in rows {
-        if lidar_label.is_empty() {
-            log::info!("  image {visual_label:<24} {visual}");
-        } else {
-            log::info!("  image {visual_label:<24} {visual:<55} | LiDAR {lidar_label:<21} {lidar}");
-        }
-    }
-
-    let mut status_counts: std::collections::BTreeMap<&str, usize> = Default::default();
-    for log in frame_logs {
-        *status_counts
-            .entry(log.visual_alignment.status.as_str())
-            .or_default() += 1;
-    }
-    let status_text = status_counts
-        .iter()
-        .map(|(status, count)| format!("{status}={count}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    log::info!("  image status: {status_text}");
     log::info!(
-        "  image correction (applied): translation [m] {} | rotation [deg] {}",
-        format_value_stats(&translation, 5),
-        format_value_stats(&rotation, 4),
+        "  LiDAR ICP [m] final (all evaluated) {}",
+        format_value_stats(&lidar_all, 5)
+    );
+    log::info!(
+        "  LiDAR ICP [m] final (icp_ok)        {}",
+        format_value_stats(&lidar_ok, 5)
     );
 
-    // オフセット掃引用の 1 行要約（key=value, 欠損は nan）。
+    for setup in &CAMERAS {
+        let camera = Some(setup.name);
+        log::info!("  {} image alignment [gray 0..255]:", setup.name);
+        let rows = [
+            (
+                "initial (all evaluated)",
+                collect(camera, false, |v| v.initial_rmse),
+            ),
+            (
+                "final (all evaluated)",
+                collect(camera, false, |v| v.final_rmse),
+            ),
+            (
+                "initial (update applied)",
+                collect(camera, true, |v| v.initial_rmse),
+            ),
+            (
+                "final (update applied)",
+                collect(camera, true, |v| v.final_rmse),
+            ),
+        ];
+        for (label, values) in rows {
+            log::info!("    {label:<24} {}", format_value_stats(&values, 3));
+        }
+
+        let mut status_counts: std::collections::BTreeMap<&str, usize> = Default::default();
+        for log in frame_logs.iter().flat_map(|log| log.cameras.iter()) {
+            if log.camera == setup.name {
+                *status_counts
+                    .entry(log.visual_alignment.status.as_str())
+                    .or_default() += 1;
+            }
+        }
+        let status_text = status_counts
+            .iter()
+            .map(|(status, count)| format!("{status}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        log::info!("    status: {status_text}");
+        log::info!(
+            "    correction (applied): translation [m] {} | rotation [deg] {}",
+            format_value_stats(
+                &collect(camera, true, |v| Some(v.translation_correction_m)),
+                5
+            ),
+            format_value_stats(
+                &collect(camera, true, |v| Some(v.rotation_correction_deg)),
+                4
+            ),
+        );
+    }
+
+    // オフセット掃引用の 1 行要約（key=value, 欠損は nan）。image_* は全カメラをまとめた値、
+    // <camera>_image_* はカメラごとの値。
     let mean = |values: &[f64]| value_stats(values).map_or(f64::NAN, |s| s.mean);
     let median = |values: &[f64]| value_stats(values).map_or(f64::NAN, |s| s.median);
+    let visual_initial = collect(None, false, |v| v.initial_rmse);
+    let visual_final = collect(None, false, |v| v.final_rmse);
+    let visual_applied_final = collect(None, true, |v| v.final_rmse);
+    let translation = collect(None, true, |v| Some(v.translation_correction_m));
+    let rotation = collect(None, true, |v| Some(v.rotation_correction_deg));
+    let per_camera = CAMERAS
+        .iter()
+        .map(|setup| {
+            let camera = Some(setup.name);
+            let initial = collect(camera, false, |v| v.initial_rmse);
+            let applied = collect(camera, true, |v| v.final_rmse);
+            format!(
+                " {name}_image_initial_rmse_mean={:.4} {name}_image_initial_rmse_median={:.4} \
+                 {name}_image_final_rmse_mean={:.4} {name}_image_evaluated={} \
+                 {name}_image_applied={}",
+                mean(&initial),
+                median(&initial),
+                mean(&collect(camera, false, |v| v.final_rmse)),
+                initial.len(),
+                applied.len(),
+                name = setup.name,
+            )
+        })
+        .collect::<String>();
     log::info!(
         "Image time offset evaluation: offset_ms={:.3} lidar_rmse_mean_m={:.6} \
          lidar_rmse_median_m={:.6} image_initial_rmse_mean={:.4} image_initial_rmse_median={:.4} \
          image_final_rmse_mean={:.4} image_evaluated={} image_applied={} \
          correction_t_median_m={:.6} correction_t_mean_m={:.6} \
-         correction_r_median_deg={:.5} correction_r_mean_deg={:.5}",
+         correction_r_median_deg={:.5} correction_r_mean_deg={:.5}{per_camera}",
         image_time_offset_sec * 1000.0,
         mean(&lidar_ok),
         median(&lidar_ok),
@@ -2471,55 +2656,65 @@ fn format_optional(value: Option<f64>, precision: usize) -> String {
     value.map_or_else(|| "-".to_string(), |value| format!("{value:.precision$}"))
 }
 
-/// 色付けしたフレーム数と、色付けしなかった理由の内訳、露光比・ブレ量の分布を表示する。
+/// カメラごとに、色付けしたフレーム数と色付けしなかった理由の内訳、露光比・ブレ量の分布を表示する。
 fn log_coloring_summary(frame_logs: &[FrameLog]) {
     if frame_logs.is_empty() {
         return;
     }
-    let mut status_counts: std::collections::BTreeMap<&str, usize> = Default::default();
-    for log in frame_logs {
-        *status_counts
-            .entry(log.coloring.status.as_str())
-            .or_default() += 1;
-    }
-    let colored = status_counts.get("colored").copied().unwrap_or(0);
-    let status_text = status_counts
-        .iter()
-        .map(|(status, count)| format!("{status}={count}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    log::info!(
-        "Coloring summary: colored {colored} / {} frames ({:.1}%) | {status_text}",
-        frame_logs.len(),
-        colored as f64 / frame_logs.len() as f64 * 100.0,
-    );
-    let collect = |get: fn(&ColoringLog) -> Option<f64>| -> Vec<f64> {
-        frame_logs
+    log::info!("Coloring summary for {} frames:", frame_logs.len());
+    for setup in &CAMERAS {
+        let logs: Vec<&ColoringLog> = frame_logs
             .iter()
-            .filter_map(|log| get(&log.coloring))
-            .filter(|value| value.is_finite())
-            .collect()
-    };
-    log::info!(
-        "  exposure ratio (all evaluated): {} | median blur [px]: {} | |w| [deg/s]: {}",
-        format_value_stats(&collect(|c| c.exposure_ratio), 3),
-        format_value_stats(&collect(|c| c.median_blur_px), 2),
-        format_value_stats(&collect(|c| c.angular_speed_deg_s), 1),
-    );
-    let updates: usize = frame_logs
-        .iter()
-        .map(|log| log.coloring.color_updates)
-        .sum();
+            .flat_map(|log| log.cameras.iter())
+            .filter(|log| log.camera == setup.name)
+            .map(|log| &log.coloring)
+            .collect();
+        let mut status_counts: std::collections::BTreeMap<&str, usize> = Default::default();
+        for log in &logs {
+            *status_counts.entry(log.status.as_str()).or_default() += 1;
+        }
+        let colored = status_counts.get("colored").copied().unwrap_or(0);
+        let status_text = status_counts
+            .iter()
+            .map(|(status, count)| format!("{status}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        log::info!(
+            "  {}: colored {colored} / {} frames ({:.1}%) | {status_text}",
+            setup.name,
+            frame_logs.len(),
+            colored as f64 / frame_logs.len() as f64 * 100.0,
+        );
+        let collect = |get: fn(&ColoringLog) -> Option<f64>| -> Vec<f64> {
+            logs.iter()
+                .filter_map(|log| get(log))
+                .filter(|value| value.is_finite())
+                .collect()
+        };
+        log::info!(
+            "    exposure ratio (all evaluated): {} | median blur [px]: {} | |w| [deg/s]: {}",
+            format_value_stats(&collect(|c| c.exposure_ratio), 3),
+            format_value_stats(&collect(|c| c.median_blur_px), 2),
+            format_value_stats(&collect(|c| c.angular_speed_deg_s), 1),
+        );
+        log::info!(
+            "    observations used for GlobalMap (after merging cameras): {}",
+            logs.iter()
+                .map(|log| log.merged_observations)
+                .sum::<usize>(),
+        );
+    }
+    let updates: usize = frame_logs.iter().map(|log| log.color_updates).sum();
     log::info!("  GlobalMap color updates (total over frames): {updates}");
-    let total = |get: fn(&ColoringLog) -> usize| -> usize {
-        frame_logs.iter().map(|log| get(&log.coloring)).sum()
-    };
     log::info!(
         "  dense color map: buffered {} points from {} frames",
-        total(|c| c.dense_points_stored),
         frame_logs
             .iter()
-            .filter(|log| log.coloring.dense_points_stored > 0)
+            .map(|log| log.dense_points_stored)
+            .sum::<usize>(),
+        frame_logs
+            .iter()
+            .filter(|log| log.dense_points_stored > 0)
             .count(),
     );
 }
@@ -2642,35 +2837,6 @@ fn retain_world_z_translation(delta: &Vector6f) -> Vector6f {
     vertical_delta
 }
 
-/// Mid-70座標の点をAiry-96座標へ写す外部変換 `T_airy96_from_mid70`。
-fn make_airy96_from_mid70_extrinsic() -> Matrix4<f64> {
-    let rotation = Matrix3::<f64>::new(0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
-    let translation = Vector3::<f64>::new(
-        MID70_ORIGIN_IN_AIRY96_X_M,
-        MID70_ORIGIN_IN_AIRY96_Y_M,
-        MID70_ORIGIN_IN_AIRY96_Z_M,
-    );
-
-    let mut transform = Matrix4::<f64>::identity();
-    transform.fixed_view_mut::<3, 3>(0, 0).copy_from(&rotation);
-    transform
-        .fixed_view_mut::<3, 1>(0, 3)
-        .copy_from(&translation);
-    transform
-}
-
-/// Airy-96内蔵IMU座標からMid-70座標への回転を返す。
-///
-/// `R_mid70_from_imu = R_mid70_from_airy96 * R_airy96_from_imu`
-fn make_imu_to_mid70_rotation() -> UnitQuaternion<f64> {
-    let imu_to_airy96 = make_imu_to_airy96_rotation();
-    let airy96_from_mid70 = make_airy96_from_mid70_extrinsic();
-    let airy96_from_mid70_rotation =
-        UnitQuaternion::from_matrix(&airy96_from_mid70.fixed_view::<3, 3>(0, 0).into_owned());
-
-    airy96_from_mid70_rotation.inverse() * imu_to_airy96
-}
-
 /// Airy-96内蔵IMU座標からAiry-96 LiDAR座標への回転を返す。
 fn make_imu_to_airy96_rotation() -> UnitQuaternion<f64> {
     UnitQuaternion::new_normalize(Quaternion::new(
@@ -2681,25 +2847,16 @@ fn make_imu_to_airy96_rotation() -> UnitQuaternion<f64> {
     ))
 }
 
-/// Livox Avia内蔵IMU座標からLiDAR座標への回転を返す。
-/// Aviaの内蔵IMUとLiDARの座標軸は同じ向きなので、回転は単位回転になる
-/// （IMU-LiDAR間の並進はファイル冒頭のコメントを参照）。
-fn make_imu_to_avia_rotation() -> UnitQuaternion<f64> {
-    UnitQuaternion::identity()
-}
-
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
 
-    use nalgebra::{Point3, Vector3};
+    use nalgebra::{Matrix3, Vector3};
 
     use super::{
-        CommandLineAction, DEFAULT_IMAGE_TIME_OFFSET_SEC, IMU, ImageFrameMetadata, LidarModel,
-        MID70_ORIGIN_IN_AIRY96_Z_M, RunOptions, apply_image_time_offset, value_stats,
-        count_imu_samples_in_time_range, make_airy96_from_mid70_extrinsic,
-        make_imu_to_airy96_rotation, make_imu_to_avia_rotation, make_imu_to_mid70_rotation,
-        parse_command_line, retain_world_z_translation,
+        CAMERAS, CommandLineAction, DEFAULT_IMAGE_TIME_OFFSET_SEC, IMU, ImageFrameMetadata,
+        apply_image_time_offset, count_imu_samples_in_time_range, make_imu_to_airy96_rotation,
+        parse_command_line, retain_world_z_translation, value_stats,
     };
 
     fn imu_sample(timestamp: f64) -> IMU {
@@ -2725,11 +2882,10 @@ mod tests {
     }
 
     #[test]
-    fn command_line_defaults_to_mid70() {
+    fn command_line_defaults() {
         let CommandLineAction::Run(options) = parse_args(&[]).unwrap() else {
             panic!("expected run action");
         };
-        assert_eq!(options.lidar_model, LidarModel::Mid70);
         assert!(options.visual_alignment_enabled);
         assert_eq!(options.image_time_offset_sec, DEFAULT_IMAGE_TIME_OFFSET_SEC);
         assert_eq!(options.output_tag, None);
@@ -2737,53 +2893,21 @@ mod tests {
 
     #[test]
     fn command_line_can_disable_visual_alignment_for_comparison() {
-        let CommandLineAction::Run(options) =
-            parse_args(&["--lidar", "avia", "--no-visual-alignment"]).unwrap()
+        let CommandLineAction::Run(options) = parse_args(&["--no-visual-alignment"]).unwrap()
         else {
             panic!("expected run action");
         };
-        assert_eq!(options.lidar_model, LidarModel::Avia);
         assert!(!options.visual_alignment_enabled);
     }
 
     #[test]
-    fn command_line_selects_airy96() {
-        let CommandLineAction::Run(RunOptions {
-            lidar_model: model, ..
-        }) = parse_args(&["--lidar", "airy96"]).unwrap()
-        else {
-            panic!("expected run action");
-        };
-        assert_eq!(model, LidarModel::Airy96);
-
-        let CommandLineAction::Run(RunOptions {
-            lidar_model: model, ..
-        }) = parse_args(&["--lidar=airy"]).unwrap()
-        else {
-            panic!("expected run action");
-        };
-        assert_eq!(model, LidarModel::Airy96);
-    }
-
-    #[test]
-    fn command_line_selects_avia() {
-        let CommandLineAction::Run(RunOptions {
-            lidar_model: model, ..
-        }) = parse_args(&["--lidar", "avia"]).unwrap()
-        else {
-            panic!("expected run action");
-        };
-        assert_eq!(model, LidarModel::Avia);
-        assert_eq!(model.input_subdir(), "avia");
-        assert_eq!(model.name(), "avia");
-
-        let CommandLineAction::Run(RunOptions {
-            lidar_model: model, ..
-        }) = parse_args(&["--lidar=livox-avia"]).unwrap()
-        else {
-            panic!("expected run action");
-        };
-        assert_eq!(model, LidarModel::Avia);
+    fn command_line_no_longer_selects_a_lidar_model() {
+        // 入力は Airy-96 だけ（パスは main.rs の定数で指定する）。
+        assert!(parse_args(&["--lidar", "avia"]).is_err());
+        assert!(matches!(
+            parse_args(&["--help"]),
+            Ok(CommandLineAction::Help)
+        ));
     }
 
     #[test]
@@ -2850,19 +2974,6 @@ mod tests {
     }
 
     #[test]
-    fn command_line_rejects_unknown_lidar() {
-        let error = match parse_args(&["--lidar", "unknown"]) {
-            Ok(_) => panic!("unknown LiDAR model must fail"),
-            Err(error) => error,
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("expected 'mid70', 'airy96', or 'avia'")
-        );
-    }
-
-    #[test]
     fn counts_imu_samples_inside_inclusive_point_cloud_interval() {
         let imu_data = [
             imu_sample(0.9),
@@ -2878,33 +2989,39 @@ mod tests {
     }
 
     #[test]
-    fn mid70_extrinsic_maps_axes_into_airy96_coordinates() {
-        let airy96_from_mid70 = make_airy96_from_mid70_extrinsic();
-        let mid70_x = Point3::new(1.0, 0.0, 0.0);
-        let airy96_point = airy96_from_mid70.transform_point(&mid70_x);
-
-        assert!((airy96_point.x - 0.0).abs() < 1e-12);
-        assert!((airy96_point.y + 1.0).abs() < 1e-12);
-        assert!((airy96_point.z - MID70_ORIGIN_IN_AIRY96_Z_M).abs() < 1e-12);
+    fn imu_to_airy96_rotation_is_a_proper_rotation() {
+        let rotation = make_imu_to_airy96_rotation();
+        let v = Vector3::new(0.3, -0.4, 0.5);
+        assert!(((rotation * v).norm() - v.norm()).abs() < 1e-12);
     }
 
+    /// 設定どおりの取り付け: camera1 は正面から見て左（−y）・外向き 30°・上向き 30°、
+    /// camera2 は正面から見て右（+y）・外向き 30°・上向き 27°。どちらも前方 2 cm、
+    /// レーザー中心（台座から 45.32 mm）の 1 cm 上。
     #[test]
-    fn imu_to_mid70_rotation_composes_back_to_airy96_rotation() {
-        let imu_vector = Vector3::new(0.3, -0.4, 0.5);
-        let imu_to_mid70 = make_imu_to_mid70_rotation();
-        let airy96_from_mid70 = make_airy96_from_mid70_extrinsic();
-        let airy96_from_mid70_rotation = airy96_from_mid70.fixed_view::<3, 3>(0, 0).into_owned();
+    fn camera_setups_match_the_measured_rig() {
+        let [camera1, camera2] = &CAMERAS;
+        assert_eq!((camera1.name, camera2.name), ("camera1", "camera2"));
+        assert_ne!(camera1.image_dir, camera2.image_dir);
+        assert_ne!(camera1.frames_json, camera2.frames_json);
 
-        let via_mid70 = airy96_from_mid70_rotation * (imu_to_mid70 * imu_vector);
-        let imu_to_airy96 = make_imu_to_airy96_rotation();
-        let direct = imu_to_airy96 * imu_vector;
-
-        assert!((via_mid70 - direct).norm() < 1e-12);
-    }
-
-    #[test]
-    fn imu_to_avia_rotation_preserves_axes() {
-        let imu_vector = Vector3::new(0.3, -0.4, 0.5);
-        assert!((make_imu_to_avia_rotation() * imu_vector - imu_vector).norm() < 1e-12);
+        let axis = |camera: &super::CameraSetup| {
+            let transform = camera.camera_from_lidar();
+            let rotation: Matrix3<f64> = transform.fixed_view::<3, 3>(0, 0).into_owned();
+            let position = -(rotation.transpose() * transform.fixed_view::<3, 1>(0, 3));
+            (rotation.transpose() * Vector3::z(), position)
+        };
+        let (axis1, position1) = axis(camera1);
+        let (axis2, position2) = axis(camera2);
+        assert!((position1 - Vector3::new(0.020, -0.067, 0.05532)).norm() < 1e-9);
+        assert!((position2 - Vector3::new(0.020, 0.070, 0.05532)).norm() < 1e-9);
+        // 前向き、外向き（camera1 は −y、camera2 は +y）、上向き
+        assert!(axis1.x > 0.7 && axis1.y < -0.4 && (axis1.z - 0.5).abs() < 1e-9);
+        assert!(
+            axis2.x > 0.7 && axis2.y > 0.4 && (axis2.z - 27f64.to_radians().sin()).abs() < 1e-9
+        );
+        // 水平方向の向き（ヨー）は ±30°
+        assert!((axis1.y.atan2(axis1.x).to_degrees() + 30.0).abs() < 1e-9);
+        assert!((axis2.y.atan2(axis2.x).to_degrees() - 30.0).abs() < 1e-9);
     }
 }

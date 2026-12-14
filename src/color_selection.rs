@@ -481,6 +481,55 @@ pub fn select_frame_colors(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 複数カメラの観測をまとめる
+// ---------------------------------------------------------------------------
+
+/// カメラごとの観測（`select_frame_colors` の `observations`）を、点ごとに 1 つにまとめる。
+///
+/// 同じ点を複数のカメラが写していれば、スコアの高い観測を残す（同点なら近い方、それも同じなら
+/// カメラ番号の小さい方）。色は混ぜない。どのカメラも色付けしなかったフレーム（全カメラ None）
+/// なら None を返す。2 つ目の戻り値は、カメラごとに「まとめた結果に選ばれた観測の数」。
+pub fn merge_color_observations(
+    per_camera: &[Option<Vec<Option<ColorObservation>>>],
+    point_count: usize,
+) -> (Option<Vec<Option<ColorObservation>>>, Vec<usize>) {
+    let mut selected = vec![0usize; per_camera.len()];
+    if per_camera.iter().all(Option::is_none) {
+        return (None, selected);
+    }
+    for observations in per_camera.iter().flatten() {
+        assert_eq!(
+            observations.len(),
+            point_count,
+            "the observations must be in the same order as the points"
+        );
+    }
+    let merged = (0..point_count)
+        .map(|index| {
+            let mut best: Option<(usize, ColorObservation)> = None;
+            for (camera, observations) in per_camera.iter().enumerate() {
+                let Some(observation) = observations.as_ref().and_then(|o| o[index]) else {
+                    continue;
+                };
+                let better = best.is_none_or(|(_, stored)| {
+                    observation.score > stored.score
+                        || (observation.score == stored.score
+                            && observation.distance_m < stored.distance_m)
+                });
+                if better {
+                    best = Some((camera, observation));
+                }
+            }
+            best.map(|(camera, observation)| {
+                selected[camera] += 1;
+                observation
+            })
+        })
+        .collect();
+    (Some(merged), selected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,6 +924,47 @@ mod tests {
         // 同じ条件の次のフレームでは置き換わらない（スコアが同じで、平均もしない）
         let (_, updates) = run_frame(&mut map, 160);
         assert_eq!(updates, 0);
+    }
+
+    #[test]
+    fn merging_cameras_keeps_the_best_scored_observation_per_point() {
+        let observation = |value: u8, score: f32, distance_m: f64| {
+            Some(ColorObservation {
+                rgb: [value; 3],
+                distance_m,
+                score,
+                existing_score_scale: 1.0,
+            })
+        };
+        let per_camera = vec![
+            Some(vec![
+                observation(1, 0.5, 2.0),
+                None,
+                observation(3, 0.4, 1.0),
+                None,
+            ]),
+            Some(vec![
+                observation(11, 0.6, 3.0),
+                observation(12, 0.2, 1.0),
+                observation(13, 0.4, 2.0),
+                None,
+            ]),
+        ];
+        let (merged, selected) = merge_color_observations(&per_camera, 4);
+        let rgb: Vec<Option<[u8; 3]>> = merged.unwrap().iter().map(|o| o.map(|o| o.rgb)).collect();
+        // 点 0: スコアの高い camera 2、点 1: camera 2 だけ、点 2: 同点なので近い camera 1
+        assert_eq!(rgb, vec![Some([11; 3]), Some([12; 3]), Some([3; 3]), None]);
+        assert_eq!(selected, vec![1, 2]);
+
+        // 片方のカメラが色付けしなかったフレームは、もう片方だけを使う
+        let (merged, selected) = merge_color_observations(&[None, per_camera[0].clone()], 4);
+        assert_eq!(merged.unwrap()[0].unwrap().rgb, [1; 3]);
+        assert_eq!(selected, vec![0, 2]);
+
+        // どのカメラも色付けしなければ None（GlobalMap の色は更新しない）
+        let (merged, selected) = merge_color_observations(&[None, None], 4);
+        assert!(merged.is_none());
+        assert_eq!(selected, vec![0, 0]);
     }
 
     #[test]

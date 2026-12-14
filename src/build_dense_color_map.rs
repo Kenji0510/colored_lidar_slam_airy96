@@ -7,9 +7,10 @@
 //!       --run-dir data/output/11222026/avia [--tile 0.5] [--window 20] [--visits 3] \
 //!       [--keep-blurry] [--out <file.pcd>]
 //!
-//! SLAM 本体と同じく、LiDAR の位置合わせが採用され、画像の質の判定（暗すぎ・白飛び・ブレすぎ）を
-//! 通ったフレームだけを使う。ただし frames/cloud_N.pcd は白飛びした画素も平均に含んでいる
-//! （SLAM 本体では白飛びの点を除いてから貯める）。
+//! LiDAR の位置合わせが採用され、少なくとも 1 台のカメラが画像の質の判定（暗すぎ・白飛び・
+//! ブレすぎ）を通ったフレームだけを使う。ただし frames/cloud_N.pcd は全カメラの色を含み、
+//! 白飛びした画素も平均に含んでいる（SLAM 本体では、判定を通ったカメラの白飛びしていない色
+//! だけを貯める）ので、結果は SLAM 本体の dense 出力と少し違う。
 
 use anyhow::{Context, Result, bail};
 use pcd_rs::Reader;
@@ -89,11 +90,14 @@ fn main() -> Result<()> {
         };
         let ok = logs.get(&result.frame_index).is_some_and(|log| {
             log.map_updated
-                && match log.coloring.status.as_str() {
-                    "colored" | "no_candidates" => true,
-                    "too_blurry" => options.keep_blurry,
-                    _ => false,
-                }
+                && log
+                    .cameras
+                    .iter()
+                    .any(|camera| match camera.coloring.status.as_str() {
+                        "colored" | "no_candidates" => true,
+                        "too_blurry" => options.keep_blurry,
+                        _ => false,
+                    })
         });
         if !ok {
             skipped += 1;

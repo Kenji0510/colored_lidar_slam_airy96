@@ -218,7 +218,7 @@ impl Default for VisualAlignmentLog {
     }
 }
 
-/// GlobalMap への色付け（ベストビュー方式）の診断。`color_selection` を参照。
+/// GlobalMap への色付け（ベストビュー方式）の、カメラ 1 台分の診断。`color_selection` を参照。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColoringLog {
@@ -244,10 +244,9 @@ pub struct ColoringLog {
     pub saturated_ratio: Option<f64>,
     /// 画像時刻のカメラの角速度の大きさ [deg/s]。
     pub angular_speed_deg_s: Option<f64>,
-    /// このフレームの観測で色が更新された GlobalMap のセル数。
-    pub color_updates: usize,
-    /// 最終の色付き点群（dense、`dense_color_map` 参照）の候補として貯めた点の数。
-    pub dense_points_stored: usize,
+    /// 全カメラの観測を点ごとにまとめたとき（スコアの高い方を残す）に、このカメラの観測が
+    /// 選ばれた点の数。GlobalMap の更新に渡したのはこれらの観測。
+    pub merged_observations: usize,
 }
 
 impl Default for ColoringLog {
@@ -264,10 +263,23 @@ impl Default for ColoringLog {
             median_blur_px: None,
             saturated_ratio: None,
             angular_speed_deg_s: None,
-            color_updates: 0,
-            dense_points_stored: 0,
+            merged_observations: 0,
         }
     }
+}
+
+/// 1 フレームの、カメラ 1 台分の結果（画像の選択・画像位置合わせ・色付け）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraFrameLog {
+    /// カメラの名前（例: "camera1"）。
+    pub camera: String,
+    /// 使用した画像（選べなかった場合は None）。
+    pub image_file_name: Option<String>,
+    /// 画像タイムスタンプ（時刻オフセット適用後）[s]。
+    pub image_timestamp_sec: Option<f64>,
+    pub visual_alignment: VisualAlignmentLog,
+    pub coloring: ColoringLog,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,8 +315,15 @@ pub struct FrameLog {
     pub pose_z: f64,
     #[serde(default)]
     pub timing: FrameTiming,
+    /// カメラごとの画像位置合わせと色付けの結果（設定のカメラの順）。
     #[serde(default)]
-    pub visual_alignment: VisualAlignmentLog,
+    pub cameras: Vec<CameraFrameLog>,
+    /// このフレームで色が更新された GlobalMap のセル数（全カメラの観測をまとめた結果）。
+    #[serde(default)]
+    pub color_updates: usize,
+    /// 最終の色付き点群（dense、`dense_color_map` 参照）の候補として貯めた点の数。
+    #[serde(default)]
+    pub dense_points_stored: usize,
     /// ESKF の LiDAR 更新を採用したか（false なら IMU 予測のみ）。
     #[serde(default)]
     pub eskf_update_applied: bool,
@@ -333,9 +352,6 @@ pub struct FrameLog {
     /// （予測を信用しすぎ）。
     #[serde(default)]
     pub eskf_prior_cost: Option<f64>,
-    /// GlobalMap への色付けの診断（色付けしなかったフレームは理由を記録）。
-    #[serde(default)]
-    pub coloring: ColoringLog,
 }
 
 #[cfg(test)]
@@ -363,6 +379,15 @@ mod tests {
         assert_eq!(log.observable_rank, 0);
         assert!(!log.map_updated);
         assert_eq!(log.timing.processing_total_ms, 0.0);
+        assert!(log.cameras.is_empty());
+        assert_eq!(log.color_updates, 0);
+    }
+
+    #[test]
+    fn camera_frame_log_fills_missing_fields_with_defaults() {
+        let log: super::CameraFrameLog = serde_json::from_str(r#"{"camera": "camera2"}"#).unwrap();
+        assert_eq!(log.camera, "camera2");
+        assert_eq!(log.visual_alignment.status, "not_run");
         assert_eq!(log.coloring.status, "not_run");
     }
 }
@@ -473,9 +498,12 @@ pub struct LidarRegistrationResult {
     pub pose: RegistrationPose,
 }
 
-/// 画像による位置合わせ（キーフレームパッチの直接法）の結果。
+/// 画像による位置合わせ（キーフレームパッチの直接法）の、カメラ 1 台分の結果。
+/// カメラは設定の順に 1 台ずつ状態を補正する（前のカメラの補正後が次のカメラの事前分布）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageRegistrationResult {
+    /// カメラの名前（例: "camera1"）。
+    pub camera: String,
     /// `VisualAlignmentLog::status` と同じ。
     pub status: String,
     /// 補正を状態へ反映したか。false の場合 `pose` は LiDAR 位置合わせの姿勢と同じ。
@@ -488,7 +516,7 @@ pub struct ImageRegistrationResult {
     pub image_file_name: Option<String>,
     /// 画像タイムスタンプ（時刻オフセット適用後）[s]。
     pub image_timestamp_sec: Option<f64>,
-    /// 画像位置合わせ後の姿勢（このフレームの最終姿勢）。
+    /// このカメラの画像位置合わせ後の姿勢（最後のカメラの値がこのフレームの最終姿勢）。
     pub pose: RegistrationPose,
 }
 
@@ -501,7 +529,10 @@ pub struct FrameRegistrationResult {
     /// LiDAR フレーム開始時刻 [s]。姿勢はこの時刻のもの。
     pub timestamp: f64,
     pub lidar: LidarRegistrationResult,
-    pub image: ImageRegistrationResult,
+    /// カメラごとの画像位置合わせの結果（設定のカメラの順）。
+    pub images: Vec<ImageRegistrationResult>,
+    /// このフレームの最終姿勢（全カメラの画像位置合わせの後）。
+    pub final_pose: RegistrationPose,
     /// 保存したボクセル化済み色付き点群の相対パス（色付き点が無く保存しなかった場合は None）。
     pub colored_cloud_file: Option<String>,
     pub colored_cloud_points: usize,

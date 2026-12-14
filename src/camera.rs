@@ -1,4 +1,5 @@
 use nalgebra::{Matrix2, Matrix3, Matrix4, Point3, Rotation3, SMatrix, Vector2, Vector3};
+use rayon::prelude::*;
 
 use crate::types::ColoredPoint;
 
@@ -128,23 +129,67 @@ pub struct CameraIntrinsics {
     pub distortion: [f64; 5],
 }
 
-impl CameraIntrinsics {
-    pub fn for_image_size(width: u32, height: u32) -> anyhow::Result<Self> {
-        let scale = match (width, height) {
-            (1920, 1200) => 1.0,
-            (960, 600) => 0.5,
-            _ => anyhow::bail!("Unsupported image size: {width}x{height}"),
-        };
+/// カメラ 1 台の内部パラメータ（キャリブレーションした画像サイズでの値）。
+///
+/// 同じ縦横比で縮小・拡大した画像（例: 1920×1200 で求めた値を 960×600 の画像に）にも使える。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraCalibration {
+    /// キャリブレーションに使った画像の大きさ [px]。
+    pub width: u32,
+    pub height: u32,
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
+    /// [k1, k2, p1, p2, k3]
+    pub distortion: [f64; 5],
+}
 
-        Ok(Self {
+/// Arducam AR0234 USB カメラ（1920×1200）のキャリブレーション値（従来の 1 台構成の値）。
+pub const AR0234_CALIBRATION: CameraCalibration = CameraCalibration {
+    width: 1920,
+    height: 1200,
+    fx: 1175.01946,
+    fy: 1177.56737,
+    cx: 939.43935,
+    cy: 627.06837,
+    distortion: [-0.136349, 0.028462, -0.002188, 0.001479, 0.0],
+};
+
+impl CameraCalibration {
+    /// `width`×`height` の画像に使う内部パラメータ。縦横比がキャリブレーション時と
+    /// 違う画像（切り抜きなど）は扱えないのでエラーにする。
+    pub fn intrinsics_for_image_size(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> anyhow::Result<CameraIntrinsics> {
+        let same_aspect =
+            u64::from(width) * u64::from(self.height) == u64::from(height) * u64::from(self.width);
+        if width == 0 || height == 0 || self.width == 0 || self.height == 0 || !same_aspect {
+            anyhow::bail!(
+                "Unsupported image size: {width}x{height} (calibrated for {}x{})",
+                self.width,
+                self.height
+            );
+        }
+        let scale = f64::from(width) / f64::from(self.width);
+        Ok(CameraIntrinsics {
             width,
             height,
-            fx: 1175.01946 * scale,
-            fy: 1177.56737 * scale,
-            cx: 939.43935 * scale,
-            cy: 627.06837 * scale,
-            distortion: [-0.136349, 0.028462, -0.002188, 0.001479, 0.0],
+            fx: self.fx * scale,
+            fy: self.fy * scale,
+            cx: self.cx * scale,
+            cy: self.cy * scale,
+            distortion: self.distortion,
         })
+    }
+}
+
+impl CameraIntrinsics {
+    /// 従来の AR0234 のキャリブレーション値を使う（カメラごとの値は `CameraCalibration`）。
+    pub fn for_image_size(width: u32, height: u32) -> anyhow::Result<Self> {
+        AR0234_CALIBRATION.intrinsics_for_image_size(width, height)
     }
 }
 
@@ -184,18 +229,91 @@ pub fn project_camera_point(point: &Point3<f64>, camera: &CameraIntrinsics) -> O
     Some((u as u32, v as u32))
 }
 
+/// 1 点を 1 台のカメラで見たときの色と、光軸からの離れ具合。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PixelSample {
+    pub rgb: [u8; 3],
+    /// 光軸からの離れ具合 tan²θ（歪み補正前の正規化座標 x/z, y/z の半径²）。
+    /// 小さいほど画像の中央に近い（歪みが小さく、写りが良い）。
+    pub off_axis: f64,
+}
+
+/// 点を 1 台のカメラの画像に投影し、写った画素の色を返す（`points` と同じ並び）。
+///
+/// `camera_from_points` は点の座標系 → カメラ座標の変換。画像の中央 75% の外・カメラの
+/// 後ろ・非有限の点は None。
+pub fn sample_point_colors(
+    points: &[Point3<f32>],
+    camera_from_points: &Matrix4<f64>,
+    camera: &CameraIntrinsics,
+    image: &image::RgbImage,
+) -> Vec<Option<PixelSample>> {
+    points
+        .par_iter()
+        .map(|point| {
+            let camera_point = camera_from_points.transform_point(&point.cast::<f64>());
+            let (u, v) = project_camera_point(&camera_point, camera)?;
+            let rgb = image.get_pixel_checked(u, v)?.0;
+            let x = camera_point.x / camera_point.z;
+            let y = camera_point.y / camera_point.z;
+            Some(PixelSample {
+                rgb,
+                off_axis: x * x + y * y,
+            })
+        })
+        .collect()
+}
+
+/// 複数のカメラの色から、点ごとに 1 台を選ぶ。
+///
+/// `per_camera[k]` はカメラ k の `sample_point_colors` の結果（画像がなければ None）。
+/// `accept(k, sample)` を満たす候補のうち、光軸に最も近い（`off_axis` が最小の）カメラの
+/// 色を使う。同じ値ならカメラ番号の小さい方。色を混ぜない（重なった範囲でもどちらか一方）。
+pub fn pick_point_colors<F>(
+    per_camera: &[Option<Vec<Option<PixelSample>>>],
+    point_count: usize,
+    accept: F,
+) -> Vec<Option<[u8; 3]>>
+where
+    F: Fn(usize, &PixelSample) -> bool + Sync,
+{
+    for samples in per_camera.iter().flatten() {
+        assert_eq!(
+            samples.len(),
+            point_count,
+            "the camera samples must be in the same order as the points"
+        );
+    }
+    (0..point_count)
+        .into_par_iter()
+        .map(|index| {
+            per_camera
+                .iter()
+                .enumerate()
+                .filter_map(|(camera, samples)| {
+                    let sample = samples.as_ref()?[index]?;
+                    accept(camera, &sample).then_some(sample)
+                })
+                .min_by(|a, b| a.off_axis.total_cmp(&b.off_axis))
+                .map(|sample| sample.rgb)
+        })
+        .collect()
+}
+
+/// 点（フレーム開始時刻の LiDAR 座標）をワールド座標へ移し、色を付ける。
+///
+/// `colors` は `lidar_points` と同じ並び（None なら全点が色なし）。XYZ が非有限の点は除く。
 pub fn colorize_world_points(
     lidar_points: &[Point3<f32>],
     world_from_lidar_start: &Matrix4<f64>,
-    rgb_image: Option<&image::RgbImage>,
-    projected_pixels: Option<&[Option<(u32, u32)>]>,
+    colors: Option<&[Option<[u8; 3]>]>,
 ) -> anyhow::Result<Vec<ColoredPoint>> {
-    if let Some(pixels) = projected_pixels {
+    if let Some(colors) = colors {
         anyhow::ensure!(
-            lidar_points.len() == pixels.len(),
-            "Point/pixel count mismatch: {} vs {}",
+            lidar_points.len() == colors.len(),
+            "Point/color count mismatch: {} vs {}",
             lidar_points.len(),
-            pixels.len(),
+            colors.len(),
         );
     }
 
@@ -212,16 +330,146 @@ pub fn colorize_world_points(
                 return None;
             }
 
-            let pixel = projected_pixels.and_then(|pixels| pixels[index]);
-
-            let rgb = match (rgb_image, pixel) {
-                (Some(image), Some((u, v))) => image.get_pixel_checked(u, v).map(|pixel| pixel.0),
-                _ => None,
-            };
-
+            let rgb = colors.and_then(|colors| colors[index]);
             Some(ColoredPoint { position, rgb })
         })
         .collect();
 
     Ok(points)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibration_scales_to_half_size_and_rejects_other_aspect_ratios() {
+        let full = AR0234_CALIBRATION
+            .intrinsics_for_image_size(1920, 1200)
+            .unwrap();
+        let half = AR0234_CALIBRATION
+            .intrinsics_for_image_size(960, 600)
+            .unwrap();
+        assert_eq!(full.fx, AR0234_CALIBRATION.fx);
+        assert!((half.fx - AR0234_CALIBRATION.fx * 0.5).abs() < 1e-12);
+        assert!((half.cy - AR0234_CALIBRATION.cy * 0.5).abs() < 1e-12);
+        assert_eq!(half.distortion, AR0234_CALIBRATION.distortion);
+        assert!(
+            AR0234_CALIBRATION
+                .intrinsics_for_image_size(1920, 1080)
+                .is_err()
+        );
+        assert!(AR0234_CALIBRATION.intrinsics_for_image_size(0, 0).is_err());
+        // 従来の関数も同じ値を返す
+        let legacy = CameraIntrinsics::for_image_size(960, 600).unwrap();
+        assert_eq!(legacy.fx, half.fx);
+        assert!(CameraIntrinsics::for_image_size(1280, 720).is_err());
+    }
+
+    /// camera1（正面から見て左＝機体の右）: 外向き 30°（−Y 側）・上向き 30°。
+    /// camera2（正面から見て右＝機体の左）: 外向き 30°（+Y 側）・上向き 27°。
+    #[test]
+    fn mount_angles_point_each_camera_outward_and_upward() {
+        let optical_axis_in_lidar = |pitch: f64, yaw: f64| {
+            let camera_from_lidar = build_camera_from_lidar(Vector3::zeros(), 0.0, pitch, yaw);
+            let rotation: Matrix3<f64> = camera_from_lidar.fixed_view::<3, 3>(0, 0).into_owned();
+            // カメラの z 軸（光軸）を LiDAR 座標で表す
+            rotation.transpose() * Vector3::z()
+        };
+        let left = optical_axis_in_lidar(-30.0, -30.0);
+        assert!(
+            (left - Vector3::new(0.75, -0.4330127, 0.5)).norm() < 1e-6,
+            "{left}"
+        );
+        let right = optical_axis_in_lidar(-27.0, 30.0);
+        assert!(
+            (right - Vector3::new(0.7716, 0.4455, 0.4540)).norm() < 1e-3,
+            "{right}"
+        );
+
+        // 画像の右（カメラ x）は水平のまま（ロール 0）、画像の下（カメラ y）は下向き
+        let camera_from_lidar = build_camera_from_lidar(Vector3::zeros(), 0.0, -30.0, -30.0);
+        let rotation: Matrix3<f64> = camera_from_lidar.fixed_view::<3, 3>(0, 0).into_owned();
+        let image_right = rotation.transpose() * Vector3::x();
+        let image_down = rotation.transpose() * Vector3::y();
+        assert!(image_right.z.abs() < 1e-12);
+        assert!(image_down.z < 0.0);
+    }
+
+    #[test]
+    fn camera_position_is_the_origin_of_the_camera_frame() {
+        let position = Vector3::new(0.020, -0.067, 0.0553);
+        let camera_from_lidar = build_camera_from_lidar(position, 0.0, -30.0, -30.0);
+        let origin = camera_from_lidar.transform_point(&Point3::from(position));
+        assert!(origin.coords.norm() < 1e-12);
+    }
+
+    #[test]
+    fn colors_come_from_the_camera_closest_to_its_optical_axis() {
+        let sample = |value: u8, off_axis: f64| {
+            Some(PixelSample {
+                rgb: [value; 3],
+                off_axis,
+            })
+        };
+        let per_camera = vec![
+            Some(vec![
+                sample(10, 0.30),
+                sample(11, 0.01),
+                None,
+                sample(13, 0.2),
+            ]),
+            None,
+            Some(vec![
+                sample(20, 0.10),
+                sample(21, 0.50),
+                sample(22, 0.4),
+                sample(250, 0.1),
+            ]),
+        ];
+        let all = pick_point_colors(&per_camera, 4, |_, _| true);
+        assert_eq!(
+            all,
+            vec![Some([20; 3]), Some([11; 3]), Some([22; 3]), Some([250; 3])]
+        );
+
+        // 受け付けない候補（ここでは白飛び）は飛ばして、次に良いカメラを使う
+        let unsaturated = pick_point_colors(&per_camera, 4, |_, s| s.rgb.iter().all(|&v| v < 250));
+        assert_eq!(unsaturated[3], Some([13; 3]));
+        // カメラ単位で除外できる
+        let only_first = pick_point_colors(&per_camera, 4, |camera, _| camera == 0);
+        assert_eq!(
+            only_first,
+            vec![Some([10; 3]), Some([11; 3]), None, Some([13; 3])]
+        );
+    }
+
+    #[test]
+    fn sampled_colors_follow_the_point_order_and_skip_points_out_of_view() {
+        let camera = CameraIntrinsics {
+            width: 320,
+            height: 240,
+            fx: 200.0,
+            fy: 200.0,
+            cx: 160.0,
+            cy: 120.0,
+            distortion: [0.0; 5],
+        };
+        let mut image = image::RgbImage::new(320, 240);
+        image.put_pixel(160, 120, image::Rgb([1, 2, 3]));
+        image.put_pixel(200, 120, image::Rgb([4, 5, 6]));
+        let points = [
+            Point3::new(0.0f32, 0.0, 5.0), // 中心
+            Point3::new(0.0, 0.0, -5.0),   // 後ろ
+            Point3::new(1.0, 0.0, 5.0),    // u = 200
+            Point3::new(100.0, 0.0, 5.0),  // 画像の外
+        ];
+        let samples = sample_point_colors(&points, &Matrix4::identity(), &camera, &image);
+        assert_eq!(samples[0].unwrap().rgb, [1, 2, 3]);
+        assert_eq!(samples[0].unwrap().off_axis, 0.0);
+        assert!(samples[1].is_none());
+        assert_eq!(samples[2].unwrap().rgb, [4, 5, 6]);
+        assert!((samples[2].unwrap().off_axis - 0.04).abs() < 1e-12);
+        assert!(samples[3].is_none());
+    }
 }

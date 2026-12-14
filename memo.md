@@ -1,6 +1,8 @@
 # NAS
 sudo mount -t nfs 10.10.10.10:/mnt/NAS/nfs /mnt/nas
 
+sudo mount -t nfs 10.10.10.10:/mnt/nvme-256/nfs /mnt/nas02
+
 # Mid70（既定値）
 cargo run --release -- --lidar mid70
 
