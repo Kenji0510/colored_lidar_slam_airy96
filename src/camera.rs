@@ -156,6 +156,20 @@ pub const AR0234_CALIBRATION: CameraCalibration = CameraCalibration {
     distortion: [-0.136349, 0.028462, -0.002188, 0.001479, 0.0],
 };
 
+/// 1280×960 で撮影するカメラのキャリブレーション値（ROS camera_calibration, plumb_bob）。
+///
+/// 画像は歪み補正せずに使うので、`projection_matrix`（補正後の画像用）ではなく
+/// `camera_matrix` と `distortion_coefficients` の値を使う。
+pub const CAMERA_1280X960_CALIBRATION: CameraCalibration = CameraCalibration {
+    width: 1280,
+    height: 960,
+    fx: 844.57714,
+    fy: 847.05978,
+    cx: 633.22991,
+    cy: 502.73775,
+    distortion: [0.037822, -0.084339, 0.002106, -0.003248, 0.0],
+};
+
 impl CameraCalibration {
     /// `width`×`height` の画像に使う内部パラメータ。縦横比がキャリブレーション時と
     /// 違う画像（切り抜きなど）は扱えないのでエラーにする。
@@ -364,6 +378,25 @@ mod tests {
         let legacy = CameraIntrinsics::for_image_size(960, 600).unwrap();
         assert_eq!(legacy.fx, half.fx);
         assert!(CameraIntrinsics::for_image_size(1280, 720).is_err());
+    }
+
+    #[test]
+    fn calibration_1280x960_uses_camera_matrix_at_native_size() {
+        let k = CAMERA_1280X960_CALIBRATION
+            .intrinsics_for_image_size(1280, 960)
+            .unwrap();
+        assert_eq!((k.width, k.height), (1280, 960));
+        assert_eq!((k.fx, k.fy, k.cx, k.cy), (844.57714, 847.05978, 633.22991, 502.73775));
+        assert_eq!(k.distortion, [0.037822, -0.084339, 0.002106, -0.003248, 0.0]);
+        // 光軸上の点は主点に写る
+        let (u, v) = project_camera_point(&Point3::new(0.0, 0.0, 2.0), &k).unwrap();
+        assert_eq!((u, v), (633, 503));
+        // 16:10 の画像は扱えない
+        assert!(
+            CAMERA_1280X960_CALIBRATION
+                .intrinsics_for_image_size(1920, 1200)
+                .is_err()
+        );
     }
 
     /// camera1（正面から見て左＝機体の右）: 外向き 30°（−Y 側）・上向き 30°。

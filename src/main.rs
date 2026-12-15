@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use nalgebra::{Matrix3, Matrix4, Point3, Quaternion, UnitQuaternion, Vector3};
 use colored_lidar_slam_airy96::{
     camera::{
-        AR0234_CALIBRATION, CameraCalibration, CameraIntrinsics, PixelSample,
+        CAMERA_1280X960_CALIBRATION, CameraCalibration, CameraIntrinsics, PixelSample,
         build_camera_from_lidar, colorize_world_points, pick_point_colors, sample_point_colors,
     },
     color_selection::{
@@ -53,9 +53,9 @@ use std::{
 /// Airy-96 の点群（cloud_<N>.pcd が並ぶディレクトリ）。
 /// rslidar_sdk の出力そのまま（追加の座標変換なし）を前提とする:
 /// 原点は Airy-96 の台座中心、x はコネクタの反対側、y は左、z はドーム方向。
-const PCD_DIR: &str = "/mnt/nas02/airy96/12142026/01/airy96/pcd";
+const PCD_DIR: &str = "/mnt/nas02/airy96/12142026/02/airy/pcd";
 /// Airy-96 内蔵 IMU のデータ（JSON）。
-const IMU_FILE: &str = "/mnt/nas02/airy96/12142026/01/airy96/imu/imu_data.json";
+const IMU_FILE: &str = "/mnt/nas02/airy96/12142026/02/airy/imu/imu_data.json";
 /// 結果の保存先: `<SAVE_ROOT_DIR>/<OUTPUT_NAME>`（`--output-tag` を付けると
 /// `<SAVE_ROOT_DIR>/<OUTPUT_NAME>_<tag>`）。
 const SAVE_ROOT_DIR: &str = "data/output/12142026";
@@ -94,27 +94,27 @@ const CAMERAS: [CameraSetup; 2] = [
     // レンズ中心: 前 2.0 cm、右 6.7 cm、レーザー中心の 1 cm 上。
     CameraSetup {
         name: "camera1",
-        image_dir: "/mnt/nas02/airy96/12142026/01/camera1",
-        frames_json: "/mnt/nas02/airy96/12142026/01/camera1/frames.json",
+        image_dir: "/mnt/nas02/airy96/12142026/02/camera1",
+        frames_json: "/mnt/nas02/airy96/12142026/02/camera1/frames.json",
         position_in_lidar_m: [0.020, -0.067, AIRY96_OPTICAL_CENTER_HEIGHT_M + 0.010],
         roll_deg: 0.0,
         pitch_deg: -30.0,
         yaw_deg: -30.0,
-        // TODO: camera1 自身のキャリブレーション値に置き換える（今は従来の 1 台構成の値）。
-        calibration: AR0234_CALIBRATION,
+        // 1280×960 のキャリブレーション値（camera_matrix + plumb_bob 歪み）。
+        calibration: CAMERA_1280X960_CALIBRATION,
     },
     // camera2: 正面から見て右（機体の左 = +y 側）。外向き 30°・上向き 27°。
     // レンズ中心: 前 2.0 cm、左 7.0 cm、レーザー中心の 1 cm 上。
     CameraSetup {
         name: "camera2",
-        image_dir: "/mnt/nas02/airy96/12142026/01/camera2",
-        frames_json: "/mnt/nas02/airy96/12142026/01/camera2/frames.json",
+        image_dir: "/mnt/nas02/airy96/12142026/02/camera2",
+        frames_json: "/mnt/nas02/airy96/12142026/02/camera2/frames.json",
         position_in_lidar_m: [0.020, 0.070, AIRY96_OPTICAL_CENTER_HEIGHT_M + 0.010],
         roll_deg: 0.0,
         pitch_deg: -27.0,
         yaw_deg: 30.0,
-        // TODO: camera2 自身のキャリブレーション値に置き換える（今は従来の 1 台構成の値）。
-        calibration: AR0234_CALIBRATION,
+        // 1280×960 のキャリブレーション値（camera_matrix + plumb_bob 歪み）。
+        calibration: CAMERA_1280X960_CALIBRATION,
     },
 ];
 
