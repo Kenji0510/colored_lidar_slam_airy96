@@ -9,7 +9,8 @@
 //!   （IMU 計測値は `ImuModel::imu_to_body` で LiDAR 軸へ回してから使う）
 //! - バイアスはボディ座標系で定義（回転・単位変換の後に引く）
 //! - 重力は (0, 0, -g) でワールド固定。初期姿勢を静止区間の加速度から
-//!   重力方向に揃えることで成立させる（`estimate_static_init`）
+//!   重力方向に揃えることで成立させる（`estimate_static_init`）。録り始めに
+//!   動いていた場合は、ジャイロで向きを揃えた加速度の平均から求める（`estimate_moving_init`）
 //! - 状態の時刻はフレーム開始時刻
 //!
 //! LiDAR 更新は ICP の 6×6 正規方程式（[δθ; δt_lidar]）をそのまま受け取り、
@@ -348,6 +349,94 @@ pub fn estimate_static_init(
         gyro_std_radps: gyro_std,
         accel_std_mps2: accel_std,
         mean_accel_norm_mps2: accel_norm,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 動いている区間からの初期化（静止判定に通らなかったときの代わり）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct MovingInitResult {
+    /// `t_start` の時点で重力方向を +z に合わせる初期姿勢（ワールド ← ボディ）。
+    pub rotation: UnitQuaternion<f64>,
+    /// `t_start` のボディ座標で見た「上」（向きを揃えた比力の時間平均の向き、単位ベクトル）。
+    pub up_in_body: Vector3<f64>,
+    /// 向きを揃えた比力の時間平均の大きさ [m/s²]。重力加速度との差は、区間の速度変化と
+    /// 加速度計の誤差による。
+    pub mean_specific_force_mps2: f64,
+    /// 区間内でジャイロを積分した回転量の合計 [rad]（どれだけ回っていたか）。
+    pub rotation_over_window_rad: f64,
+    pub sample_count: usize,
+}
+
+/// 録り始めに動いていても、`[t_start, t_start + window_s]` の IMU から `t_start` の傾き
+/// （重力方向）を求める。
+///
+/// 各サンプルの比力を、ジャイロで積分した回転で `t_start` の向きに揃えてから時間平均する。
+/// 揃えた比力は `R0ᵀ (a + g·up)`（R0 は `t_start` の姿勢、a はワールドの加速度）なので、
+/// 区間で平均すると加速度の項は「区間の速度変化 ÷ 区間の長さ」まで小さくなり、重力の向きが
+/// 残る。傾きの誤差はおおよそ |水平方向の速度変化| / (g · window_s)
+/// （手持ちで 1 秒なら 1〜3° 程度）。ジャイロバイアスは分からないので引かない
+/// （0.01 rad/s なら 1 秒で 0.6° 程度の誤差）。加速度計の倍率は、動いている区間からは
+/// 正しく求まらないので補正しない。
+///
+/// 回転の積分と比力の向きの扱いは `propagate` と同じ（区間の終端側のサンプルを使い、
+/// 比力は区間の始点の向きで回す）。
+pub fn estimate_moving_init(
+    imu_data: &[IMU],
+    model: &ImuModel,
+    t_start: f64,
+    config: &StaticInitConfig,
+    gravity_mps2: f64,
+) -> Result<MovingInitResult, StaticInitError> {
+    let t_end = t_start + config.window_s;
+    let begin = imu_data.partition_point(|s| s.timestamp < t_start);
+    let end = imu_data.partition_point(|s| s.timestamp <= t_end);
+    let sample_count = end.saturating_sub(begin);
+    let required = config.min_samples.max(2);
+    if sample_count < required {
+        return Err(StaticInitError::TooFewSamples {
+            count: sample_count,
+            required,
+        });
+    }
+
+    // body(t) の向きを body(t_start) から見た回転。
+    let mut relative = UnitQuaternion::<f64>::identity();
+    let mut force_integral = Vector3::<f64>::zeros();
+    let mut duration = 0.0;
+    let mut rotation_over_window = 0.0;
+    for_each_imu_step(imu_data, model, t_start, t_end, |omega, accel, dt| {
+        force_integral += relative * accel * dt;
+        duration += dt;
+        rotation_over_window += omega.norm() * dt;
+        relative *= UnitQuaternion::from_scaled_axis(omega * dt);
+        relative.renormalize();
+    });
+    if duration <= 0.0 {
+        return Err(StaticInitError::TooFewSamples {
+            count: sample_count,
+            required,
+        });
+    }
+
+    let mean_force = force_integral / duration;
+    let norm = mean_force.norm();
+    if !(0.7 * gravity_mps2..=1.3 * gravity_mps2).contains(&norm) {
+        return Err(StaticInitError::BadAccelMagnitude { norm_mps2: norm });
+    }
+    let rotation =
+        UnitQuaternion::rotation_between(&mean_force, &Vector3::z()).unwrap_or_else(|| {
+            UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f64::consts::PI)
+        });
+
+    Ok(MovingInitResult {
+        rotation,
+        up_in_body: mean_force / norm,
+        mean_specific_force_mps2: norm,
+        rotation_over_window_rad: rotation_over_window,
+        sample_count,
     })
 }
 
@@ -1226,6 +1315,128 @@ mod tests {
         assert!(matches!(
             estimate_static_init(&imu, &model, 0.0, &config, G),
             Err(StaticInitError::NotStatic { .. })
+        ));
+    }
+
+    fn init_config() -> StaticInitConfig {
+        StaticInitConfig {
+            window_s: 1.0,
+            min_samples: 50,
+            max_gyro_std_radps: 0.02,
+            max_accel_std_mps2: 0.1,
+            normalize_accel_magnitude: true,
+        }
+    }
+
+    /// 手持ちで回しながら揺らしているセンサの IMU 列（200 Hz・1 秒）を作る。
+    /// `push_mps2` はワールド座標で一定の加速度（区間の速度変化 / 区間の長さ に相当）。
+    /// 返り値は (IMU 列, t = 0 のボディ座標での真の「上」)。
+    fn moving_imu(
+        initial: UnitQuaternion<f64>,
+        push_mps2: Vector3<f64>,
+    ) -> (Vec<IMU>, Vector3<f64>) {
+        let rate = 200.0;
+        let dt = 1.0 / rate;
+        let mut attitude = initial;
+        let mut imu = Vec::new();
+        for k in 1..=(rate as usize) {
+            let t = k as f64 * dt;
+            // 最大 30°/s 前後で 3 軸とも回す
+            let omega = Vector3::new(
+                0.5 * (7.0 * t).sin(),
+                0.4 * (5.0 * t).cos(),
+                0.3 * (3.0 * t).sin(),
+            );
+            // 手の揺れ（1 秒で整数周期なので平均は 0）+ 一定の押し
+            let two_pi = 2.0 * std::f64::consts::PI;
+            let shake = 1.5
+                * Vector3::new(
+                    (two_pi * 3.0 * t).sin(),
+                    (two_pi * 2.0 * t).cos(),
+                    (two_pi * 4.0 * t).sin(),
+                );
+            let accel_world = shake + push_mps2;
+            // 比力は区間の始点の姿勢で測る（推定側の離散化と同じ）
+            let force_body = attitude.inverse() * (accel_world + Vector3::new(0.0, 0.0, G));
+            imu.push(sample(t, omega.into(), (force_body / G).into()));
+            attitude *= UnitQuaternion::from_scaled_axis(omega * dt);
+        }
+        (imu, initial.inverse() * Vector3::z())
+    }
+
+    fn angle_deg(a: &Vector3<f64>, b: &Vector3<f64>) -> f64 {
+        (a.dot(b) / (a.norm() * b.norm()))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees()
+    }
+
+    #[test]
+    fn moving_init_recovers_the_initial_tilt_while_rotating() {
+        // 前が 15° 下がり、左が 11° 下がった姿勢から回し始める
+        let initial =
+            UnitQuaternion::from_euler_angles((-11f64).to_radians(), 15f64.to_radians(), 0.4);
+        let (imu, true_up) = moving_imu(initial, Vector3::zeros());
+        let model = ImuModel::new(UnitQuaternion::identity(), G);
+
+        // 静止判定には通らない
+        assert!(matches!(
+            estimate_static_init(&imu, &model, 0.0, &init_config(), G),
+            Err(StaticInitError::NotStatic { .. })
+        ));
+
+        let init = estimate_moving_init(&imu, &model, 0.0, &init_config(), G).unwrap();
+        assert!(
+            angle_deg(&init.up_in_body, &true_up) < 0.2,
+            "{}",
+            init.up_in_body
+        );
+        // 初期姿勢で回すと、t = 0 のボディの「上」がワールド +z に来る
+        assert!((init.rotation * true_up - Vector3::z()).norm() < 0.005);
+        assert!(init.rotation_over_window_rad > 0.2);
+        assert_eq!(init.sample_count, 200);
+
+        // 向きを揃えずに平均すると、回った分だけずれる（揃える意味の確認）
+        let plain = imu
+            .iter()
+            .fold(Vector3::zeros(), |sum, s| sum + model.measurement(s).1);
+        assert!(angle_deg(&plain, &true_up) > 3.0);
+    }
+
+    #[test]
+    fn moving_init_error_grows_with_the_mean_acceleration_in_the_window() {
+        // 1 秒で 0.3 m/s 加速した（平均 0.3 m/s²）区間: 誤差は atan(0.3 / g) ≈ 1.75°
+        let initial = UnitQuaternion::from_euler_angles(0.1, -0.2, 0.0);
+        let (imu, true_up) = moving_imu(initial, Vector3::new(0.3, 0.0, 0.0));
+        let model = ImuModel::new(UnitQuaternion::identity(), G);
+        let init = estimate_moving_init(&imu, &model, 0.0, &init_config(), G).unwrap();
+        let error = angle_deg(&init.up_in_body, &true_up);
+        let expected = (0.3 / G).atan().to_degrees();
+        assert!((error - expected).abs() < 0.3, "error={error:.2} deg");
+    }
+
+    #[test]
+    fn moving_init_matches_static_init_for_a_still_sensor_and_needs_samples() {
+        let tilt = UnitQuaternion::from_euler_angles(5f64.to_radians(), -3f64.to_radians(), 0.0);
+        let up_body = tilt.inverse() * Vector3::z();
+        let imu: Vec<IMU> = (1..=200)
+            .map(|k| {
+                sample(
+                    k as f64 * 0.005,
+                    [0.0; 3],
+                    [up_body.x, up_body.y, up_body.z],
+                )
+            })
+            .collect();
+        let model = ImuModel::new(UnitQuaternion::identity(), G);
+        let moving = estimate_moving_init(&imu, &model, 0.0, &init_config(), G).unwrap();
+        let still = estimate_static_init(&imu, &model, 0.0, &init_config(), G).unwrap();
+        assert!(moving.rotation.angle_to(&still.rotation) < 1e-9);
+        assert!((moving.mean_specific_force_mps2 - G).abs() < 1e-4);
+
+        assert!(matches!(
+            estimate_moving_init(&imu[..10], &model, 0.0, &init_config(), G),
+            Err(StaticInitError::TooFewSamples { .. })
         ));
     }
 

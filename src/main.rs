@@ -13,7 +13,7 @@ use colored_lidar_slam_airy96::{
     deskew_points::deskew_points,
     eskf::{
         Eskf, EskfConfig, ImuModel, ImuNoise, InitialStd, NavState, STANDARD_GRAVITY_MPS2,
-        StaticInitConfig, estimate_static_init,
+        StaticInitConfig, StaticInitError, estimate_moving_init, estimate_static_init,
     },
     file_handler::{
         find_nearest_image_frame, load_image_meta, load_imu_data, load_pcd_files, load_pcd_xyzit,
@@ -53,9 +53,9 @@ use std::{
 /// Airy-96 の点群（cloud_<N>.pcd が並ぶディレクトリ）。
 /// rslidar_sdk の出力そのまま（追加の座標変換なし）を前提とする:
 /// 原点は Airy-96 の台座中心、x はコネクタの反対側、y は左、z はドーム方向。
-const PCD_DIR: &str = "/mnt/nas02/airy96/12142026/02/airy/pcd";
+const PCD_DIR: &str = "/mnt/nas02/airy96/12142026/01/airy/pcd";
 /// Airy-96 内蔵 IMU のデータ（JSON）。
-const IMU_FILE: &str = "/mnt/nas02/airy96/12142026/02/airy/imu/imu_data.json";
+const IMU_FILE: &str = "/mnt/nas02/airy96/12142026/01/airy/imu/imu_data.json";
 /// 結果の保存先: `<SAVE_ROOT_DIR>/<OUTPUT_NAME>`（`--output-tag` を付けると
 /// `<SAVE_ROOT_DIR>/<OUTPUT_NAME>_<tag>`）。
 const SAVE_ROOT_DIR: &str = "data/output/12142026";
@@ -92,14 +92,16 @@ const AIRY96_OPTICAL_CENTER_HEIGHT_M: f64 = 0.04532;
 const CAMERAS: [CameraSetup; 2] = [
     // camera1: 正面から見て左（機体の右 = −y 側）。外向き 30°・上向き 30°。
     // レンズ中心: 前 2.0 cm、右 6.7 cm、レーザー中心の 1 cm 上。
+    // 値を 0 に近づける（プラス方向に足す）と、色が下にずれます。
+    // 色を右にずらすには、2台とも yaw をマイナス方向に動かします。
     CameraSetup {
         name: "camera1",
-        image_dir: "/mnt/nas02/airy96/12142026/02/camera1",
-        frames_json: "/mnt/nas02/airy96/12142026/02/camera1/frames.json",
+        image_dir: "/mnt/nas02/airy96/12142026/01/camera1",
+        frames_json: "/mnt/nas02/airy96/12142026/01/camera1/frames.json",
         position_in_lidar_m: [0.020, -0.067, AIRY96_OPTICAL_CENTER_HEIGHT_M + 0.010],
         roll_deg: 0.0,
-        pitch_deg: -30.0,
-        yaw_deg: -30.0,
+        pitch_deg: -24.0,
+        yaw_deg: -31.7,
         // 1280×960 のキャリブレーション値（camera_matrix + plumb_bob 歪み）。
         calibration: CAMERA_1280X960_CALIBRATION,
     },
@@ -107,12 +109,12 @@ const CAMERAS: [CameraSetup; 2] = [
     // レンズ中心: 前 2.0 cm、左 7.0 cm、レーザー中心の 1 cm 上。
     CameraSetup {
         name: "camera2",
-        image_dir: "/mnt/nas02/airy96/12142026/02/camera2",
-        frames_json: "/mnt/nas02/airy96/12142026/02/camera2/frames.json",
+        image_dir: "/mnt/nas02/airy96/12142026/01/camera2",
+        frames_json: "/mnt/nas02/airy96/12142026/01/camera2/frames.json",
         position_in_lidar_m: [0.020, 0.070, AIRY96_OPTICAL_CENTER_HEIGHT_M + 0.010],
         roll_deg: 0.0,
-        pitch_deg: -27.0,
-        yaw_deg: 30.0,
+        pitch_deg: -23.0,
+        yaw_deg: 34.0,
         // 1280×960 のキャリブレーション値（camera_matrix + plumb_bob 歪み）。
         calibration: CAMERA_1280X960_CALIBRATION,
     },
@@ -387,6 +389,9 @@ const STATIC_INIT_MIN_SAMPLES: usize = 50;
 const STATIC_INIT_MAX_GYRO_STD_RADPS: f64 = 0.02;
 const STATIC_INIT_MAX_ACCEL_STD_MPS2: f64 = 0.15;
 const STATIC_INIT_NORMALIZE_ACCEL_MAGNITUDE: bool = true;
+// 録り始めに動いていて静止判定に通らなかったとき（傾きは `estimate_moving_init` で求める）の
+// 初期速度の標準偏差。速度は 0 と置くが、手持ちで 0.2〜0.5 m/s 程度は動いているので広げる。
+const MOVING_INIT_VELOCITY_STD_MPS: f64 = 0.5;
 
 fn make_eskf_config() -> EskfConfig {
     EskfConfig {
@@ -418,7 +423,7 @@ fn initialize_eskf(
     imu_origin_in_lidar_frame: Vector3<f64>,
     first_frame_start_time: f64,
 ) -> Eskf {
-    let config = make_eskf_config();
+    let mut config = make_eskf_config();
     // IMU の加速度は g 単位（従来の predict_pose_by_imu と同じ前提）。
     let mut imu_model = ImuModel::new(imu_to_lidar, STANDARD_GRAVITY_MPS2);
     let mut initial_state = NavState::default();
@@ -458,6 +463,55 @@ fn initialize_eskf(
             imu_model.accel_scale *= init.accel_scale_correction;
             initial_state.rot = init.rotation;
             initial_state.bg = init.gyro_bias;
+        }
+        Err(error @ StaticInitError::NotStatic { .. }) => {
+            // 録り始めに動いていた。水平と仮定すると、そのときの傾きがそのまま重力の向きの
+            // 誤差になり、速度へ漏れ続ける（約 17° の傾きで暴走した例がある）。
+            // ジャイロで向きを揃えた加速度の平均から傾きを求める。
+            match estimate_moving_init(
+                imu_data,
+                &imu_model,
+                first_frame_start_time,
+                &static_init_config,
+                config.gravity_mps2,
+            ) {
+                Ok(init) => {
+                    let (roll, pitch, _) = init.rotation.euler_angles();
+                    let tilt = init.up_in_body.z.clamp(-1.0, 1.0).acos();
+                    log::warn!(
+                        "ESKF static init failed: {error}. The rig was moving at the start, so \
+                         the initial tilt was estimated from the gyro-aligned mean accelerometer \
+                         over {:.1} s: tilt={:.2} deg (roll={:.2} deg, pitch={:.2} deg), \
+                         up in LiDAR=[{:.3}, {:.3}, {:.3}], |mean f|={:.3} m/s^2, \
+                         rotated {:.1} deg in the window, samples={}. Expect about 1-3 deg of \
+                         tilt error; gyro bias starts at 0 and the initial velocity std is \
+                         {MOVING_INIT_VELOCITY_STD_MPS} m/s. Keep the rig still for ~2 s at the \
+                         start of a recording for the best initialization.",
+                        STATIC_INIT_WINDOW_S,
+                        tilt.to_degrees(),
+                        roll.to_degrees(),
+                        pitch.to_degrees(),
+                        init.up_in_body.x,
+                        init.up_in_body.y,
+                        init.up_in_body.z,
+                        init.mean_specific_force_mps2,
+                        init.rotation_over_window_rad.to_degrees(),
+                        init.sample_count,
+                    );
+                    initial_state.rot = init.rotation;
+                    config.initial_std.velocity_mps = config
+                        .initial_std
+                        .velocity_mps
+                        .max(MOVING_INIT_VELOCITY_STD_MPS);
+                }
+                Err(moving_error) => {
+                    log::warn!(
+                        "ESKF static init failed: {error}; the moving-start estimate also \
+                         failed ({moving_error}); assuming a level sensor with zero bias \
+                         (gravity direction errors will leak into velocity)"
+                    );
+                }
+            }
         }
         Err(error) => {
             log::warn!(
